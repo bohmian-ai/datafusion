@@ -29,6 +29,7 @@ workspace = true
 
 [dev-dependencies]
 criterion = { workspace = true }
+datafusion-functions-nested = { workspace = true }
 
 [[bench]]
 name = "schema_rewrite"
