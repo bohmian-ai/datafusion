@@ -1921,7 +1921,6 @@ dependencies = [
  "arrow",
  "arrow-ipc",
  "arrow-schema",
- "bohmian-parquet-variant",
  "bohmian-parquet-variant-compute",
  "chrono",
  "criterion",
