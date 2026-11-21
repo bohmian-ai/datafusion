@@ -419,6 +419,11 @@ impl PhysicalExpr for CastExpr {
                 protobuf::PhysicalCastNode {
                     expr: Some(Box::new(ctx.encode_child(self.expr())?)),
                     arrow_type: Some(self.cast_type().try_into()?),
+                    // An explicit target field travels with its metadata
+                    // and nullability, as the logical `CastNode` does, so an
+                    // extension type survives the round trip.
+                    metadata: self.target_metadata().cloned().unwrap_or_default().into(),
+                    nullable: self.target_nullable(),
                 },
             ))),
         }))
@@ -458,7 +463,18 @@ impl CastExpr {
             internal_datafusion_err!("CastExpr is missing required field 'arrow_type'")
         })?;
 
-        Ok(Arc::new(CastExpr::new(expr, arrow_type.try_into()?, None)))
+        let cast_type: DataType = arrow_type.try_into()?;
+        Ok(Arc::new(match cast_expr.nullable {
+            Some(nullable) => CastExpr::new_with_target_field(
+                expr,
+                Arc::new(
+                    Field::new("", cast_type, nullable)
+                        .with_metadata(cast_expr.metadata.clone()),
+                ),
+                None,
+            ),
+            None => CastExpr::new(expr, cast_type, None),
+        }))
     }
 }
 
@@ -1573,9 +1589,63 @@ mod proto_tests {
         PhysicalExprNode {
             expr_id: None,
             expr_type: Some(physical_expr_node::ExprType::Cast(Box::new(
-                PhysicalCastNode { expr, arrow_type },
+                PhysicalCastNode {
+                    expr,
+                    arrow_type,
+                    metadata: Default::default(),
+                    nullable: None,
+                },
             ))),
         }
+    }
+
+    /// A cast to an explicit field keeps that field's metadata and
+    /// nullability through the proto round trip; a type-only cast stays
+    /// type-only.
+    #[test]
+    fn proto_round_trip_keeps_an_explicit_target_field() {
+        let schema = Schema::new(vec![Field::new("a", Int32, false)]);
+        let target = Arc::new(Field::new("", Int64, true).with_metadata(
+            std::collections::HashMap::from([(
+                "ARROW:extension:name".to_owned(),
+                "example".to_owned(),
+            )]),
+        ));
+        let cast = CastExpr::new_with_target_field(
+            col("a", &schema).unwrap(),
+            Arc::clone(&target),
+            None,
+        );
+        let encoder = StubEncoder::ok();
+        let node = cast
+            .try_to_proto(&PhysicalExprEncodeCtx::new(&encoder))
+            .unwrap()
+            .expect("CastExpr encodes");
+        let decoder = StubDecoder::ok();
+        let decoded = CastExpr::try_from_proto(
+            &node,
+            &PhysicalExprDecodeCtx::new(&schema, &decoder),
+        )
+        .unwrap();
+        let decoded = decoded.downcast_ref::<CastExpr>().expect("a CastExpr");
+        assert_eq!(decoded.target_metadata(), Some(target.metadata()));
+        assert_eq!(decoded.target_nullable(), Some(true));
+        assert_eq!(
+            decoded.return_field(&schema).unwrap().metadata(),
+            target.metadata()
+        );
+
+        let plain = proto_cast_fixture()
+            .try_to_proto(&PhysicalExprEncodeCtx::new(&encoder))
+            .unwrap()
+            .expect("CastExpr encodes");
+        let plain = CastExpr::try_from_proto(
+            &plain,
+            &PhysicalExprDecodeCtx::new(&schema, &decoder),
+        )
+        .unwrap();
+        let plain = plain.downcast_ref::<CastExpr>().expect("a CastExpr");
+        assert!(!plain.has_explicit_metadata());
     }
 
     #[test]

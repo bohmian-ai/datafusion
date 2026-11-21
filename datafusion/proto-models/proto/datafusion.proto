@@ -1234,6 +1234,10 @@ message PhysicalTryCastNode {
 message PhysicalCastNode {
   PhysicalExprNode expr = 1;
   datafusion_common.ArrowType arrow_type = 2;
+  // The explicit target field's metadata; empty for a type-only cast.
+  map<string, string> metadata = 3;
+  // The explicit target field's nullability; absent for a type-only cast.
+  optional bool nullable = 4;
 }
 
 message PhysicalNegativeNode {
