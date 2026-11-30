@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 mod nlj_spill_unmatched;
 mod repartition_mem_limit;
+mod sort_fair_pool;
 mod union_nullable_spill;
 mod view_spill_compaction;
 use arrow::array::{

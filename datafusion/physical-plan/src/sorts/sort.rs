@@ -742,19 +742,18 @@ impl ExternalSorter {
         };
 
         let concurrency = SortConcurrency::for_current_runtime(&self.sort_concurrency);
+        // Time this task's setup and collection work, excluding sorts, which
+        // time themselves, and waits for jobs.
+        timer.stop();
         let streams = if let Some(concurrency) = concurrency {
-            // Time this task's setup and collection work, excluding waits for jobs.
-            timer.stop();
-            let streams = self
-                .prepare_sort_runs(runs, &concurrency)
+            self.prepare_sort_runs(runs, &concurrency)
                 .with_elapsed_compute(elapsed_compute.clone())
-                .await?;
-            timer.restart();
-            streams
+                .await?
         } else {
-            // Outside a multithreaded runtime, sort each run when the merge polls it.
-            self.sort_run_streams(runs)?
+            // Outside a multithreaded runtime, sort the runs inline before merging.
+            self.sort_run_streams(runs).await?
         };
+        timer.restart();
 
         StreamingMergeBuilder::new()
             .with_streams(streams)
@@ -960,22 +959,40 @@ impl ExternalSorter {
         Ok((sizes, shared_input_size))
     }
 
-    /// Sorts each run into its own stream, splitting `self.reservation` between
-    /// them.
-    fn sort_run_streams(
-        &self,
+    /// Sorts each run, one after another, into its own stream, splitting
+    /// `self.reservation` between them.
+    ///
+    /// Every run is sorted before the merge starts, as on multithreaded
+    /// runtimes: runs that share input buffers hold that input's reservation
+    /// until the last of them is sorted, so sorting them lazily from the merge
+    /// would keep it reserved while the merge reserves its batches and cursors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first run that fails to sort or to reserve
+    /// its output.
+    async fn sort_run_streams(
+        &mut self,
         runs: Vec<RecordBatch>,
     ) -> Result<Vec<SendableRecordBatchStream>> {
         let (sizes, shared_input_size) = self.sort_run_sizes(&runs)?;
         let shared_input =
             shared_input_size.map(|size| Arc::new(self.reservation.split(size)));
-        runs.into_iter()
+        let sorts = runs
+            .into_iter()
             .zip(sizes)
             .map(|(run, size)| {
                 let reservation = self.reservation.split(size);
-                self.sort_batch_stream(run, reservation, shared_input.clone())
+                self.sort_run(run, reservation, shared_input.clone())
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // Only the sorts hold the shared input now; the last one releases it.
+        drop(shared_input);
+        let mut streams = Vec::with_capacity(sorts.len());
+        for sort in sorts {
+            streams.push(Self::with_lookahead(sort.await?));
+        }
+        Ok(streams)
     }
 
     /// Sorts a single `RecordBatch` into a single stream.
