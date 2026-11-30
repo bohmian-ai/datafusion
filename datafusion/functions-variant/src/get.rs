@@ -139,19 +139,15 @@ impl ScalarUDFImpl for VariantGet {
         args: ReturnFieldArgs,
     ) -> Option<Vec<InputFieldRequirement>> {
         let root = args.arg_fields.first()?;
-        let leaf = args
-            .scalar_arguments
-            .get(1..)?
-            .iter()
-            .map(|key| key.and_then(|key| key.try_as_str().flatten()))
-            .collect::<Option<Vec<_>>>()
-            .and_then(|keys| shredded_leaf(root.data_type(), &keys));
+        let field_paths = match VariantGetPath::from_literals(
+            args.scalar_arguments.get(1..)?.iter().copied(),
+        ) {
+            Some(path) => path.required_storage_paths(root.data_type()),
+            None => vec![vec![]],
+        };
         Some(vec![InputFieldRequirement {
             arg_index: 0,
-            field_paths: match leaf {
-                Some(leaf) => vec![vec!["metadata".to_owned()], leaf],
-                None => vec![vec![]],
-            },
+            field_paths,
             accepts_any_layout: true,
         }])
     }
@@ -164,14 +160,153 @@ impl ScalarUDFImpl for VariantGet {
         if !self.text {
             return None;
         }
-        let keys = args
-            .scalar_arguments
-            .get(1..)?
+        VariantGetPath::from_literals(args.scalar_arguments.get(1..)?.iter().copied())?
+            .text_stored_value(args.arg_fields.first()?.data_type())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows;
+        let (root, path) = args
+            .args
+            .split_first()
+            .expect("return_field_from_args requires a root and a path");
+        let root = decode(root, rows)?;
+        let literal = path
             .iter()
-            .map(|key| key.and_then(|key| key.try_as_str().flatten()))
+            .map(|step| match step {
+                ColumnarValue::Scalar(scalar) => Some(scalar),
+                ColumnarValue::Array(_) => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        Ok(ColumnarValue::Array(match literal {
+            Some(literal) => {
+                match VariantGetPath::from_literals(literal.into_iter().map(Some)) {
+                    Some(path) => path.evaluate(&root, self.text)?,
+                    // A literal null key matches nothing.
+                    None => render(&null_variants(rows), self.text)?,
+                }
+            }
+            // Row-wise decoding needs objects unshredded.
+            None => render(
+                &per_row_get(&unshred_variant(&root)?, path, rows)?,
+                self.text,
+            )?,
+        }))
+    }
+}
+
+/// One literal step of a `variant_get` path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VariantPathStep {
+    /// An object key; dots, quotes and the empty string are part of the key.
+    Key(String),
+    /// An array index; a negative index matches nothing.
+    Index(i64),
+}
+
+/// A fully literal `variant_get` / `variant_get_text` path and the
+/// semantics both functions apply to it.
+///
+/// This is the one definition of what a literal path reads from shredded
+/// storage, when its text is stored as-is, and how it evaluates and
+/// renders; [`VariantGet`] and readers that execute the functions at the
+/// source both call it, so they cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VariantGetPath {
+    /// Steps from the root, in order; never empty.
+    steps: Vec<VariantPathStep>,
+}
+
+impl VariantGetPath {
+    /// The path of `steps`; `None` when `steps` is empty.
+    pub fn new(steps: Vec<VariantPathStep>) -> Option<Self> {
+        (!steps.is_empty()).then_some(Self { steps })
+    }
+
+    /// Parses the literal path arguments that follow the root: a string is
+    /// a key and an integer an index. `None` when any element is not a
+    /// literal, is SQL null, or is an integer outside `i64`, all of which
+    /// match nothing or need row-wise resolution.
+    pub fn from_literals<'a>(
+        literals: impl IntoIterator<Item = Option<&'a ScalarValue>>,
+    ) -> Option<Self> {
+        let steps = literals
+            .into_iter()
+            .map(|literal| match literal? {
+                scalar if scalar.is_null() => None,
+                ScalarValue::Utf8(Some(key))
+                | ScalarValue::LargeUtf8(Some(key))
+                | ScalarValue::Utf8View(Some(key)) => {
+                    Some(VariantPathStep::Key(key.clone()))
+                }
+                scalar => match scalar.cast_to(&DataType::Int64).ok()? {
+                    ScalarValue::Int64(Some(index)) => {
+                        Some(VariantPathStep::Index(index))
+                    }
+                    _ => None,
+                },
+            })
             .collect::<Option<Vec<_>>>()?;
+        Self::new(steps)
+    }
+
+    /// The steps from the root.
+    pub fn steps(&self) -> &[VariantPathStep] {
+        &self.steps
+    }
+
+    /// The object keys of a path made only of keys; `None` when it has an
+    /// index.
+    fn keys(&self) -> Option<Vec<&str>> {
+        self.steps
+            .iter()
+            .map(|step| match step {
+                VariantPathStep::Key(key) => Some(key.as_str()),
+                VariantPathStep::Index(_) => None,
+            })
+            .collect()
+    }
+
+    /// The arrow-rs path elements; `None` when an index is negative, which
+    /// matches nothing.
+    fn elements(&self) -> Option<Vec<VariantPathElement<'static>>> {
+        self.steps
+            .iter()
+            .map(|step| match step {
+                VariantPathStep::Key(key) => Some(VariantPathElement::field(key.clone())),
+                VariantPathStep::Index(index) => {
+                    usize::try_from(*index).ok().map(VariantPathElement::index)
+                }
+            })
+            .collect()
+    }
+
+    /// The struct field paths of a root stored as `storage` that this path
+    /// reads; an empty path means the whole root.
+    ///
+    /// Against a root that shreds an object, a key path needs the root
+    /// `metadata` and, following each key through `typed_value.<key>`,
+    /// either the whole shredded subtree of the last key or the residual
+    /// `value` of the first level that does not shred the next key: the
+    /// standard layout never repeats a shredded field in its residual. An
+    /// unshredded root or a path with an index reads the whole root.
+    pub fn required_storage_paths(&self, storage: &DataType) -> Vec<Vec<String>> {
+        match self.keys().and_then(|keys| shredded_leaf(storage, &keys)) {
+            Some(leaf) => vec![vec!["metadata".to_owned()], leaf],
+            None => vec![vec![]],
+        }
+    }
+
+    /// Where `variant_get_text` of this path over a root stored as `storage`
+    /// is stored as-is: when every key is shredded and the last key's
+    /// `typed_value` is a string, integer, or Boolean, its value is the
+    /// result wherever that key's residual `value` is null, since casting
+    /// those to text renders them exactly as the function does. `None` for
+    /// any other path or storage.
+    pub fn text_stored_value(&self, storage: &DataType) -> Option<StoredValue> {
+        let keys = self.keys()?;
         let (last, parents) = keys.split_last()?;
-        let mut fields = object_fields(args.arg_fields.first()?.data_type())?;
+        let mut fields = object_fields(storage)?;
         let mut path = Vec::new();
         for key in parents {
             let child = fields.find(key)?.1;
@@ -202,51 +337,56 @@ impl ScalarUDFImpl for VariantGet {
         })
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let rows = args.number_rows;
-        let (root, path) = args
-            .args
-            .split_first()
-            .expect("return_field_from_args requires a root and a path");
-        let root = decode(root, rows)?;
-        let literal = path
-            .iter()
-            .map(|step| match step {
-                ColumnarValue::Scalar(scalar) => Some(scalar_path_element(scalar)),
-                ColumnarValue::Array(_) => None,
-            })
-            .collect::<Option<Vec<_>>>();
-        let found = match literal {
-            // A literal null key matches nothing.
-            Some(path) if path.iter().any(Option::is_none) => {
-                let mut builder = VariantArrayBuilder::new(rows);
-                builder.append_nulls(rows);
-                builder.build()
-            }
-            Some(path) => {
-                let path = VariantPath::new(path.into_iter().flatten().collect());
-                // No requested type keeps a shredded leaf shredded, so a
-                // string column renders without row-wise decoding. A key
-                // arrow-rs proves missing comes back as an untyped
-                // `NullArray`, which is a null Variant in every row.
-                let root: ArrayRef = root.into();
-                let found = variant_get(&root, GetOptions::new_with_path(path))?;
-                if found.data_type() == &DataType::Null {
-                    let mut builder = VariantArrayBuilder::new(rows);
-                    builder.append_nulls(rows);
-                    builder.build()
-                } else {
-                    VariantArray::try_new(found.as_ref())?
-                }
-            }
-            // Row-wise decoding needs objects unshredded.
-            None => per_row_get(&unshred_variant(&root)?, path, rows)?,
+    /// The value at this path in each row of `root`: a canonical nullable
+    /// Variant, or, when `text`, nullable `Utf8` holding a string as itself,
+    /// any other value as its JSON text, and SQL null for a null row, a
+    /// missing step, a negative index, or a Variant null.
+    ///
+    /// `root` may be in any layout, including a partial shredded storage
+    /// holding only [`Self::required_storage_paths`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the arrow error raised while extracting, decoding, or
+    /// rendering a value.
+    pub fn evaluate(&self, root: &VariantArray, text: bool) -> Result<ArrayRef> {
+        let rows = root.len();
+        let Some(steps) = self.elements() else {
+            return render(&null_variants(rows), text);
         };
-        Ok(ColumnarValue::Array(if self.text {
-            as_text(&found)?
+        // No requested type keeps a shredded leaf shredded, so a string
+        // column renders without row-wise decoding. A key arrow-rs proves
+        // missing comes back as an untyped `NullArray`, which is a null
+        // Variant in every row.
+        let root: ArrayRef = root.clone().into();
+        let found =
+            variant_get(&root, GetOptions::new_with_path(VariantPath::new(steps)))?;
+        if found.data_type() == &DataType::Null {
+            render(&null_variants(rows), text)
         } else {
-            canonical(&found)?
-        }))
+            render(&VariantArray::try_new(found.as_ref())?, text)
+        }
+    }
+}
+
+/// `rows` null Variants.
+fn null_variants(rows: usize) -> VariantArray {
+    let mut builder = VariantArrayBuilder::new(rows);
+    builder.append_nulls(rows);
+    builder.build()
+}
+
+/// The output of either function for the selected values `found`: text
+/// when `text`, otherwise the canonical Variant.
+///
+/// # Errors
+///
+/// Returns the arrow error raised while decoding or rendering a value.
+fn render(found: &VariantArray, text: bool) -> Result<ArrayRef> {
+    if text {
+        as_text(found)
+    } else {
+        canonical(found)
     }
 }
 
@@ -343,14 +483,12 @@ fn per_row_get(
         .collect::<Result<Vec<_>>>()?;
     let mut builder = VariantArrayBuilder::new(rows);
     for row in 0..rows {
-        let steps = columns
+        let literals = columns
             .iter()
-            .map(|column| {
-                ScalarValue::try_from_array(column, row)
-                    .ok()
-                    .and_then(|step| scalar_path_element(&step))
-            })
-            .collect::<Option<Vec<_>>>();
+            .map(|column| ScalarValue::try_from_array(column, row).ok())
+            .collect::<Vec<_>>();
+        let steps = VariantGetPath::from_literals(literals.iter().map(Option::as_ref))
+            .and_then(|path| path.elements());
         let root_value = match steps {
             Some(steps) if root.is_valid(row) => {
                 Some((root.try_value(row)?, VariantPath::new(steps)))
@@ -374,26 +512,6 @@ fn is_path_type(data_type: &DataType) -> bool {
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
     ) || data_type.is_integer()
-}
-
-/// One literal path element; `None` for SQL null or a negative index.
-fn scalar_path_element(scalar: &ScalarValue) -> Option<VariantPathElement<'static>> {
-    if scalar.is_null() {
-        return None;
-    }
-    match scalar {
-        ScalarValue::Utf8(Some(key))
-        | ScalarValue::LargeUtf8(Some(key))
-        | ScalarValue::Utf8View(Some(key)) => {
-            Some(VariantPathElement::field(key.clone()))
-        }
-        other => match other.cast_to(&DataType::Int64).ok()? {
-            ScalarValue::Int64(Some(index)) => {
-                usize::try_from(index).ok().map(VariantPathElement::index)
-            }
-            _ => None,
-        },
-    }
 }
 
 /// The physical path, inside a shredded Variant of type `storage`, of the
@@ -452,6 +570,50 @@ mod tests {
                 "a".to_owned(),
             )]));
         VariantArray::try_new(variant_get(&root, options).unwrap().as_ref()).unwrap()
+    }
+
+    /// A literal path parses into keys and indexes, declares the shredded
+    /// leaves it reads and its stored text, and evaluates over the root.
+    #[test]
+    fn literal_path_reads_and_renders_shredded_storage() {
+        let a = ScalarValue::from("a");
+        let null = ScalarValue::Utf8(None);
+        let path = VariantGetPath::from_literals([Some(&a)]).unwrap();
+        assert_eq!(path.steps(), [VariantPathStep::Key("a".to_owned())]);
+        assert_eq!(VariantGetPath::from_literals([Some(&a), Some(&null)]), None);
+        assert_eq!(VariantGetPath::from_literals([Some(&a), None]), None);
+
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":"x"}"#),
+            Some(r#"{"a":7}"#),
+            Some(r#"{"b":1}"#),
+        ]));
+        let object = DataType::Struct(vec![Field::new("a", DataType::Utf8, true)].into());
+        let root = shred_variant(&json_to_variant(&json).unwrap(), &object).unwrap();
+        let storage = ArrayRef::from(root.clone()).data_type().clone();
+        assert_eq!(
+            path.required_storage_paths(&storage),
+            vec![
+                vec!["metadata".to_owned()],
+                vec!["typed_value".to_owned(), "a".to_owned()],
+            ]
+        );
+        let stored = path.text_stored_value(&storage).unwrap();
+        assert_eq!(stored.typed_path, ["typed_value", "a", "typed_value"]);
+        assert_eq!(stored.residual_path, ["typed_value", "a", "value"]);
+
+        let text = path.evaluate(&root, true).unwrap();
+        let text = text.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(
+            text.iter().collect::<Vec<_>>(),
+            vec![Some("x"), Some("7"), None]
+        );
+        let negative = VariantGetPath::new(vec![VariantPathStep::Index(-1)]).unwrap();
+        assert_eq!(
+            negative.required_storage_paths(&storage),
+            vec![Vec::<String>::new()]
+        );
+        assert_eq!(negative.evaluate(&root, true).unwrap().null_count(), 3);
     }
 
     /// Every value of a shredded string key comes straight from its column,
