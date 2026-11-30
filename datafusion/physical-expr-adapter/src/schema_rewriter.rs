@@ -780,9 +780,10 @@ impl DefaultPhysicalExprAdapterRewriter {
         if extracted.return_field(&self.physical_file_schema)? == logical_return_field {
             return Ok(Some(extracted));
         }
-        Ok(Some(Arc::new(
-            cast.with_new_expr_and_target_field(extracted, logical_return_field),
-        )))
+        Ok(Some(Arc::new(cast.with_new_expr_and_target_field(
+            extracted,
+            logical_return_field,
+        ))))
     }
 
     /// Rewrite `array_transform(cast(l AS List<E>), x -> body(x))`, or any
@@ -1298,7 +1299,6 @@ mod tests {
         RecordBatch, RecordBatchOptions, StringArray, StringViewArray, StructArray,
         record_batch,
     };
-    use arrow::datatypes as arrow_schema;
     use arrow::datatypes::{Field, Fields, Schema};
     use datafusion_common::assert_contains;
     use datafusion_expr::Operator;
