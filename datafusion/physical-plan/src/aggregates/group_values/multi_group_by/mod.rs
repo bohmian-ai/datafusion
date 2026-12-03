@@ -13,6 +13,8 @@ mod fixed_size_binary;
 mod list;
 pub(super) use clustered::GroupValuesClustered;
 pub mod primitive;
+mod primitive_two;
+pub use primitive_two::GroupValuesTwoPrimitive;
 pub mod row_backed;
 
 use std::mem::{self, size_of};
@@ -44,6 +46,202 @@ use hashbrown::hash_table::HashTable;
 
 const NON_INLINED_FLAG: u64 = 0x8000000000000000;
 const VALUE_MASK: u64 = 0x7FFFFFFFFFFFFFFF;
+
+/// Entry count at which [`GroupValuesColumn`] promotes its hash table from a
+/// single flat table to 256 radix-partitioned sub-tables.
+const TWO_LEVEL_THRESHOLD: usize = 65_536;
+
+/// Number of radix buckets in two-level mode (top 8 hash bits).
+const NUM_BUCKETS: usize = 256;
+
+/// Shift to extract the top 8 bits of a 64-bit hash.
+const BUCKET_SHIFT: u32 = 56;
+
+/// Odd Fibonacci multiplier to remix hashes for two-level sub-tables so
+/// hashbrown's top-7-bit H2 SIMD tag retains full entropy.
+const TWO_LEVEL_HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline]
+fn two_level_bucket(hash: u64) -> usize {
+    (hash >> BUCKET_SHIFT) as usize
+}
+
+#[inline]
+fn two_level_sub_hash(hash: u64) -> u64 {
+    hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
+}
+
+/// Adaptive single-level / two-level hash table backing [`GroupValuesColumn`].
+enum ColumnHashTable {
+    Single(HashTable<(u64, GroupIndexView)>),
+    TwoLevel {
+        buckets: Box<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>,
+        len: usize,
+    },
+}
+
+impl Default for ColumnHashTable {
+    fn default() -> Self {
+        Self::Single(HashTable::with_capacity(0))
+    }
+}
+
+impl ColumnHashTable {
+    fn with_capacity(cap: usize) -> Self {
+        Self::Single(HashTable::with_capacity(cap))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(t) => t.len(),
+            Self::TwoLevel { len, .. } => *len,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    fn is_two_level(&self) -> bool {
+        matches!(self, Self::TwoLevel { .. })
+    }
+
+    #[inline]
+    fn find(
+        &self,
+        hash: u64,
+        eq: impl FnMut(&(u64, GroupIndexView)) -> bool,
+    ) -> Option<&(u64, GroupIndexView)> {
+        match self {
+            Self::Single(table) => table.find(hash, eq),
+            Self::TwoLevel { buckets, .. } => {
+                buckets[two_level_bucket(hash)].find(two_level_sub_hash(hash), eq)
+            }
+        }
+    }
+
+    #[inline]
+    fn find_mut(
+        &mut self,
+        hash: u64,
+        eq: impl FnMut(&(u64, GroupIndexView)) -> bool,
+    ) -> Option<&mut (u64, GroupIndexView)> {
+        match self {
+            Self::Single(table) => table.find_mut(hash, eq),
+            Self::TwoLevel { buckets, .. } => {
+                buckets[two_level_bucket(hash)].find_mut(two_level_sub_hash(hash), eq)
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_accounted(
+        &mut self,
+        entry: (u64, GroupIndexView),
+        map_size: &mut usize,
+    ) {
+        let hash = entry.0;
+        match self {
+            Self::Single(table) => {
+                table.insert_accounted(entry, |(h, _)| *h, map_size);
+                if table.len() >= TWO_LEVEL_THRESHOLD {
+                    self.promote_to_two_level(map_size);
+                }
+            }
+            Self::TwoLevel { buckets, len } => {
+                let bucket = &mut buckets[two_level_bucket(hash)];
+                let old_cap = bucket.capacity();
+                bucket.insert_unique(two_level_sub_hash(hash), entry, |(h, _)| {
+                    two_level_sub_hash(*h)
+                });
+                let new_cap = bucket.capacity();
+                if new_cap > old_cap {
+                    *map_size += (new_cap - old_cap) * size_of::<(u64, GroupIndexView)>();
+                }
+                *len += 1;
+            }
+        }
+    }
+
+    #[cold]
+    fn promote_to_two_level(&mut self, map_size: &mut usize) {
+        let old = mem::replace(self, Self::Single(HashTable::new()));
+        let Self::Single(mut table) = old else {
+            *self = old;
+            return;
+        };
+
+        let len = table.len();
+        let per_bucket_cap = (len / NUM_BUCKETS).max(16);
+        let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
+        for _ in 0..NUM_BUCKETS {
+            buckets_vec.push(HashTable::with_capacity(per_bucket_cap));
+        }
+        let mut buckets: Box<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]> =
+            buckets_vec
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("NUM_BUCKETS tables constructed");
+
+        for entry in table.drain() {
+            let bucket = &mut buckets[two_level_bucket(entry.0)];
+            bucket.insert_unique(two_level_sub_hash(entry.0), entry, |(h, _)| {
+                two_level_sub_hash(*h)
+            });
+        }
+
+        *map_size = size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>()
+            + buckets
+                .iter()
+                .map(|b| b.capacity() * size_of::<(u64, GroupIndexView)>())
+                .sum::<usize>();
+        *self = Self::TwoLevel { buckets, len };
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&mut (u64, GroupIndexView)) -> bool) {
+        match self {
+            Self::Single(table) => table.retain(f),
+            Self::TwoLevel { buckets, len } => {
+                let mut kept = 0usize;
+                for bucket in buckets.iter_mut() {
+                    bucket.retain(&mut f);
+                    kept += bucket.len();
+                }
+                *len = kept;
+            }
+        }
+    }
+
+    fn shrink_to_fit(&mut self, map_size: &mut usize) {
+        match self {
+            Self::Single(table) => {
+                table.shrink_to_fit(|(hash, _)| *hash);
+                *map_size = table.capacity() * size_of::<(u64, GroupIndexView)>();
+            }
+            Self::TwoLevel { buckets, .. } => {
+                let mut total = size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>();
+                for bucket in buckets.iter_mut() {
+                    bucket.shrink_to_fit(|(hash, _)| two_level_sub_hash(*hash));
+                    total += bucket.capacity() * size_of::<(u64, GroupIndexView)>();
+                }
+                *map_size = total;
+            }
+        }
+    }
+
+    fn clear_shrink(&mut self, num_rows: usize, map_size: &mut usize) {
+        let mut fresh = HashTable::new();
+        if num_rows > 0 {
+            fresh.reserve(num_rows, |_| 0);
+        }
+        *map_size = fresh.capacity() * size_of::<(u64, GroupIndexView)>();
+        *self = Self::Single(fresh);
+    }
+}
 
 /// Trait for storing a single column of group values in [`GroupValuesColumn`]
 ///
@@ -179,7 +377,7 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     /// instead we store the `group indices` pointing to values in `GroupValues`.
     /// And we use [`GroupIndexView`] to represent such `group indices` in table.
     ///
-    map: HashTable<(u64, GroupIndexView)>,
+    map: ColumnHashTable,
 
     /// The size of `map` in bytes
     map_size: usize,
@@ -286,7 +484,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
 
     /// Create a new instance of GroupValuesColumn if supported for the specified schema
     pub fn try_new(schema: SchemaRef) -> Result<Self> {
-        let map = HashTable::with_capacity(0);
+        let map = ColumnHashTable::with_capacity(0);
         let group_values = Self::build_group_columns(&schema)?;
         Ok(Self {
             schema,
@@ -437,7 +635,6 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                     // for hasher function, use precomputed hash value
                     self.map.insert_accounted(
                         (target_hash, GroupIndexView::new_inlined(group_idx as u64)),
-                        |(hash, _group_index)| *hash,
                         &mut self.map_size,
                     );
                     group_idx
@@ -554,10 +751,8 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                     GroupIndexView::new_inlined(current_group_idx as u64);
 
                 // Insert the `group index view` and its hash into `map`
-                // for hasher function, use precomputed hash value
                 self.map.insert_accounted(
                     (target_hash, group_index_view),
-                    |(hash, _)| *hash,
                     &mut self.map_size,
                 );
 
@@ -1070,6 +1265,106 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         }
     }
 
+    fn intern_limited(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        max_groups: usize,
+    ) -> Result<bool> {
+        let normalized: Option<Vec<ArrayRef>> = cols
+            .iter()
+            .any(|col| col.data_type().is_nested() && has_float_leaf(col.data_type()))
+            .then(|| cols.iter().map(normalize_floats).collect());
+        let cols = normalized.as_deref().unwrap_or(cols);
+
+        let n_rows = cols[0].len();
+        groups.clear();
+        groups.reserve(n_rows);
+
+        let batch_hashes = &mut self.hashes_buffer;
+        batch_hashes.clear();
+        batch_hashes.resize(n_rows, 0);
+        create_hashes(cols, &self.random_state, batch_hashes)?;
+
+        let mut skipped_any = false;
+        for (row, &target_hash) in batch_hashes.iter().enumerate() {
+            let existing = self.map.find(target_hash, |(exist_hash, _)| {
+                target_hash == *exist_hash
+            });
+
+            let matched_group = existing.and_then(|(_, view)| {
+                if view.is_non_inlined() {
+                    let list_offset = view.value() as usize;
+                    for &group_idx in &self.group_index_lists[list_offset] {
+                        if self
+                            .group_values
+                            .iter()
+                            .enumerate()
+                            .all(|(i, gv)| gv.equal_to(group_idx, &cols[i], row))
+                        {
+                            return Some(group_idx);
+                        }
+                    }
+                    None
+                } else {
+                    let group_idx = view.value() as usize;
+                    if self
+                        .group_values
+                        .iter()
+                        .enumerate()
+                        .all(|(i, gv)| gv.equal_to(group_idx, &cols[i], row))
+                    {
+                        Some(group_idx)
+                    } else {
+                        None
+                    }
+                }
+            });
+
+            if let Some(group_idx) = matched_group {
+                groups.push(group_idx);
+                continue;
+            }
+
+            if self.group_values[0].len() >= max_groups {
+                groups.push(usize::MAX);
+                skipped_any = true;
+                continue;
+            }
+
+            let group_idx = self.group_values[0].len();
+            for (i, group_value) in self.group_values.iter_mut().enumerate() {
+                group_value.append_val(&cols[i], row)?;
+            }
+
+            if let Some((_, group_index_view)) =
+                self.map.find_mut(target_hash, |(exist_hash, _)| {
+                    target_hash == *exist_hash
+                })
+            {
+                if group_index_view.is_non_inlined() {
+                    let list_offset = group_index_view.value() as usize;
+                    self.group_index_lists[list_offset].push(group_idx);
+                } else {
+                    let list_offset = self.group_index_lists.len();
+                    let exist_group_index = group_index_view.value() as usize;
+                    self.group_index_lists
+                        .push(vec![exist_group_index, group_idx]);
+                    *group_index_view =
+                        GroupIndexView::new_non_inlined(list_offset as u64);
+                }
+            } else {
+                self.map.insert_accounted(
+                    (target_hash, GroupIndexView::new_inlined(group_idx as u64)),
+                    &mut self.map_size,
+                );
+            }
+            groups.push(group_idx);
+        }
+
+        Ok(skipped_any)
+    }
+
     fn size(&self) -> usize {
         let group_values_size = self.group_values.allocated_size()
             + self
@@ -1223,8 +1518,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
     }
 
     fn shrink_to_fit(&mut self) {
-        self.map.shrink_to_fit(|(hash, _)| *hash);
-        self.map_size = self.map.capacity() * size_of::<(u64, usize)>();
+        self.map.shrink_to_fit(&mut self.map_size);
         // Scratch for one `intern` call.
         self.hashes_buffer.clear();
         self.hashes_buffer.shrink_to_fit();
@@ -1242,9 +1536,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         // `clear_shrink` is infallible by trait signature.
         self.group_values = Self::build_group_columns(&self.schema)
             .expect("schema previously validated in try_new");
-        self.map.clear();
-        self.map.shrink_to(num_rows, |_| 0); // hasher does not matter since the map is cleared
-        self.map_size = self.map.capacity() * size_of::<(u64, usize)>();
+        self.map.clear_shrink(num_rows, &mut self.map_size);
         self.hashes_buffer.clear();
         self.hashes_buffer.shrink_to(num_rows);
 
@@ -1294,7 +1586,7 @@ mod tests {
         compute::{concat_batches, take},
         util::pretty::pretty_format_batches,
     };
-    use datafusion_common::{Result, utils::proxy::HashTableAllocExt};
+    use datafusion_common::Result;
     use datafusion_expr::{EmitTo, GroupSelection};
 
     use crate::aggregates::group_values::{
@@ -2766,7 +3058,6 @@ mod tests {
         let group_index_view = GroupIndexView::new_inlined(group_index);
         group_values.map.insert_accounted(
             (hash_key, group_index_view),
-            |(hash, _)| *hash,
             &mut group_values.map_size,
         );
     }
@@ -2781,8 +3072,45 @@ mod tests {
         group_values.group_index_lists.push(group_indices);
         group_values.map.insert_accounted(
             (hash_key, group_index_view),
-            |(hash, _)| *hash,
             &mut group_values.map_size,
         );
+    }
+
+    #[test]
+    fn test_two_level_column_hash_table_promotion() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("phrase", DataType::Utf8View, false),
+        ]));
+        let mut gv = GroupValuesColumn::<false>::try_new(schema)?;
+        assert!(!gv.map.is_two_level());
+
+        let n = super::TWO_LEVEL_THRESHOLD + 2_000;
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..n as i64));
+        let phrases: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..n).map(|i| format!("phrase-{i}")),
+        ));
+
+        let mut groups = Vec::new();
+        gv.intern(&[Arc::clone(&ids), Arc::clone(&phrases)], &mut groups)?;
+        assert!(gv.map.is_two_level());
+        assert_eq!(gv.len(), n);
+        assert_eq!(groups, (0..n).collect::<Vec<_>>());
+
+        // Duplicate pass hits existing entries without inserting new groups.
+        let mut groups2 = Vec::new();
+        gv.intern(&[ids, phrases], &mut groups2)?;
+        assert_eq!(groups2, groups);
+        assert_eq!(gv.len(), n);
+
+        // Emit first 1,000 groups and verify remaining entries stay valid.
+        let first = gv.emit(EmitTo::First(1_000))?;
+        assert_eq!(first[0].len(), 1_000);
+        assert_eq!(gv.len(), n - 1_000);
+
+        gv.clear_shrink(0);
+        assert!(!gv.map.is_two_level());
+        assert!(gv.is_empty());
+        Ok(())
     }
 }

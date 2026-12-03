@@ -33,7 +33,6 @@ use datafusion_macros::user_doc;
 use regex::{CaptureLocations, Regex};
 
 use super::compile_regex;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -271,16 +270,21 @@ struct ShortRegex {
 }
 
 /// Holds the normal compiled regex together with the optional fast path used
-/// for `regexp_replace(str, '^...(capture)...*$', '\1')`.
+/// for `regexp_replace(str, '^...(capture)...*$', '\1')` and a reusable output
+/// scratch buffer to avoid per-row `String` allocations.
 struct OptimizedRegex {
     /// Full regex used for the normal replacement path and as a correctness fallback.
     re: Regex,
     /// Precomputed state for the direct-extraction fast path, when applicable.
     short_re: Option<ShortRegex>,
+    /// Reusable output buffer for general replacements across rows in a batch.
+    scratch: String,
+    /// Whether the replacement template contains `$` (capture expansion).
+    has_dollar: bool,
 }
 
 impl OptimizedRegex {
-    /// Builds any reusable state needed by the extraction fast path.
+    /// Builds any reusable state needed by the extraction fast path and buffer reuse.
     ///
     /// The fast path is only enabled for single replacements where the pattern
     /// and replacement satisfy [`try_build_short_extract_regex`].
@@ -296,43 +300,113 @@ impl OptimizedRegex {
             ShortRegex { short_re, locs }
         });
 
-        Self { re, short_re }
+        Self {
+            re,
+            short_re,
+            scratch: String::new(),
+            has_dollar: replacement.contains('$'),
+        }
     }
 
-    /// Applies the direct-extraction fast path when it preserves the result of
-    /// `Regex::replacen`; otherwise falls back to the full regex replacement.
-    fn replacen<'a>(
-        &mut self,
+    /// Replaces into `self.scratch` without per-row `String` allocation,
+    /// returning a borrowed slice of either `val` (if unmatched) or `self.scratch`.
+    fn replacen_buffered<'a>(
+        &'a mut self,
         val: &'a str,
         limit: usize,
         replacement: &str,
-    ) -> Cow<'a, str> {
-        // If this pattern is not eligible for direct extraction, use the full regex.
-        let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() else {
-            return self.re.replacen(val, limit, replacement);
-        };
-
-        // If the shortened regex does not match, the original anchored regex would
-        // also leave the input unchanged.
-        if short_re.captures_read(locs, val).is_none() {
-            return Cow::Borrowed(val);
+    ) -> &'a str {
+        if !self.has_dollar {
+            // No capture expansion needed: DFA `find`/`find_iter` + direct copy.
+            if limit == 1 {
+                let Some(m) = self.re.find(val) else {
+                    return val;
+                };
+                self.scratch.clear();
+                self.scratch.push_str(&val[..m.start()]);
+                self.scratch.push_str(replacement);
+                self.scratch.push_str(&val[m.end()..]);
+                return &self.scratch;
+            }
+            let mut it = self.re.find_iter(val).peekable();
+            if it.peek().is_none() {
+                return val;
+            }
+            self.scratch.clear();
+            let mut last = 0;
+            for (count, m) in it.enumerate() {
+                if limit > 0 && count >= limit {
+                    break;
+                }
+                self.scratch.push_str(&val[last..m.start()]);
+                self.scratch.push_str(replacement);
+                last = m.end();
+            }
+            self.scratch.push_str(&val[last..]);
+            return &self.scratch;
         }
 
-        // `captures_read` succeeded, so the overall shortened match is present.
-        let match_end = locs.get(0).unwrap().1;
-        if memchr(b'\n', &val.as_bytes()[match_end..]).is_some() {
-            // If there is a newline after the match, we can't use the short
-            // regex since it won't match across lines. Fall back to the full
-            // regex replacement.
-            return self.re.replacen(val, limit, replacement);
+        // Capture expansion needed: reuse `self.scratch` across rows.
+        if limit == 1 {
+            let Some(caps) = self.re.captures(val) else {
+                return val;
+            };
+            let m = caps.get(0).unwrap();
+            self.scratch.clear();
+            self.scratch.push_str(&val[..m.start()]);
+            caps.expand(replacement, &mut self.scratch);
+            self.scratch.push_str(&val[m.end()..]);
+            return &self.scratch;
         }
-        // The fast path only applies to `${1}` replacements, so the result is
-        // either capture group 1 or the empty string if that group did not match.
-        if let Some((start, end)) = locs.get(1) {
-            Cow::Borrowed(&val[start..end])
-        } else {
-            Cow::Borrowed("")
+
+        let mut it = self.re.captures_iter(val).peekable();
+        if it.peek().is_none() {
+            return val;
         }
+        self.scratch.clear();
+        let mut last = 0;
+        for (count, caps) in it.enumerate() {
+            if limit > 0 && count >= limit {
+                break;
+            }
+            let m = caps.get(0).unwrap();
+            self.scratch.push_str(&val[last..m.start()]);
+            caps.expand(replacement, &mut self.scratch);
+            last = m.end();
+        }
+        self.scratch.push_str(&val[last..]);
+        &self.scratch
+    }
+
+    /// Applies the direct-extraction fast path when it preserves the result of
+    /// `Regex::replacen`; otherwise falls back to the buffer-reusing replacement path.
+    fn replacen<'a>(
+        &'a mut self,
+        val: &'a str,
+        limit: usize,
+        replacement: &str,
+    ) -> &'a str {
+        if let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() {
+            // If the shortened regex does not match, the original anchored regex would
+            // also leave the input unchanged.
+            if short_re.captures_read(locs, val).is_none() {
+                return val;
+            }
+
+            // `captures_read` succeeded, so the overall shortened match is present.
+            let match_end = locs.get(0).unwrap().1;
+            if memchr(b'\n', &val.as_bytes()[match_end..]).is_none() {
+                // The fast path only applies to `${1}` replacements, so the result is
+                // either capture group 1 or the empty string if that group did not match.
+                return if let Some((start, end)) = locs.get(1) {
+                    &val[start..end]
+                } else {
+                    ""
+                };
+            }
+        }
+
+        self.replacen_buffered(val, limit, replacement)
     }
 }
 
@@ -652,7 +726,7 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
             for val in string_view_array.iter() {
                 if let Some(val) = val {
                     let result = opt_re.replacen(val, limit, replacement.as_str());
-                    builder.append_value(result.as_ref());
+                    builder.append_value(result);
                 } else {
                     builder.append_null();
                 }

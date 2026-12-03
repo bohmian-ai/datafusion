@@ -1255,6 +1255,10 @@ enum ShortCircuitStrategy {
 /// Maximum share of rows still needing evaluation before filtering.
 const PRE_SELECTION_THRESHOLD: f32 = 0.2;
 
+/// Higher pre-selection threshold for `LIKE` conjuncts whose per-row string
+/// scan is much more expensive than filtering `Utf8View` / primitive columns.
+const LIKE_PRE_SELECTION_THRESHOLD: f32 = 0.5;
+
 /// Returns the short-circuit strategy for `OR` with a Boolean LHS.
 /// All true returns the LHS; all false returns the RHS. Sparse false rows
 /// trigger pre-selection at [`PRE_SELECTION_THRESHOLD`].
@@ -1420,9 +1424,19 @@ fn pre_selection_scatter(
     Ok(ColumnarValue::Array(Arc::new(boolean_result)))
 }
 
+/// Returns `true` if `expr` or any of its children is a [`LikeExpr`].
+fn contains_like_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.is::<crate::expressions::LikeExpr>()
+        || expr
+            .children()
+            .into_iter()
+            .any(contains_like_expr)
+}
+
 /// Selects undecided rows when some are false, at most
-/// [`PRE_SELECTION_THRESHOLD`] of the original batch remain, and evaluating
-/// `conjunct` on all rows is not cheap and infallible.
+/// [`PRE_SELECTION_THRESHOLD`] (or [`LIKE_PRE_SELECTION_THRESHOLD`] for `LIKE`
+/// conjuncts) of the original batch remain, and evaluating `conjunct` on all
+/// rows is not cheap and infallible.
 fn rows_to_filter_before(
     conjunct: &Arc<dyn PhysicalExpr>,
     result: &ColumnarValue,
@@ -1434,9 +1448,17 @@ fn rows_to_filter_before(
     };
     let undecided = not_false(array.as_boolean());
     let undecided_count = undecided.true_count();
+    let ratio = undecided_count as f32 / num_rows as f32;
+    let threshold = if ratio <= PRE_SELECTION_THRESHOLD {
+        PRE_SELECTION_THRESHOLD
+    } else if ratio <= LIKE_PRE_SELECTION_THRESHOLD && contains_like_expr(conjunct) {
+        LIKE_PRE_SELECTION_THRESHOLD
+    } else {
+        return None;
+    };
     // Classify last: it walks the whole conjunct.
     (undecided_count < array.len()
-        && undecided_count as f32 / num_rows as f32 <= PRE_SELECTION_THRESHOLD
+        && ratio <= threshold
         && !is_cheap_and_infallible(conjunct, schema))
     .then_some(undecided)
 }

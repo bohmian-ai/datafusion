@@ -6,6 +6,22 @@ use arrow::record_batch::RecordBatch;
 
 use crate::metrics;
 
+/// Group count above which partial-aggregation hash tables spill out of L2
+/// cache and adaptive cost-based skip thresholds engage.
+const ADAPTIVE_L2_GROUPS_THRESHOLD: usize = 65_536;
+
+/// Group count above which partial-aggregation hash tables spill out of L3
+/// cache and require stronger reduction to justify partial hashing.
+const ADAPTIVE_L3_GROUPS_THRESHOLD: usize = 262_144;
+
+/// Minimum rows in a batch before marginal new-group rate is sampled for
+/// regime-shift detection.
+const ADAPTIVE_MIN_MARGINAL_BATCH_ROWS: usize = 4_096;
+
+/// Number of consecutive high-cardinality batches required before marginal
+/// regime-shift detection triggers skipping.
+const ADAPTIVE_CONSECUTIVE_MARGINAL_BATCHES: u8 = 2;
+
 /// Tracks if the aggregate should skip partial aggregations
 ///
 /// Used by [`crate::aggregates::hash_stream::PartialHashAggregateStream`].
@@ -39,6 +55,9 @@ pub(super) struct SkipAggregationProbe {
     /// Flag indicating further updates of `SkipAggregationProbe` state won't
     /// make any effect (set either while probing or on probing completion)
     is_locked: bool,
+    /// Consecutive batches above [`ADAPTIVE_L2_GROUPS_THRESHOLD`] whose
+    /// marginal new-group ratio exceeded `probe_ratio_threshold`.
+    consecutive_high_marginal_batches: u8,
 
     // ========================================================================
     // METRICS:
@@ -65,7 +84,25 @@ impl SkipAggregationProbe {
             probe_ratio_threshold,
             should_skip: false,
             is_locked: false,
+            consecutive_high_marginal_batches: 0,
             skipped_aggregation_rows,
+        }
+    }
+
+    /// Computes the cost-based effective skip ratio threshold for the current
+    /// number of distinct groups.
+    ///
+    /// Below [`ADAPTIVE_L2_GROUPS_THRESHOLD`], the configured threshold is used
+    /// verbatim. Above L2/L3 cache sizes, partial hashing pays cache-miss and
+    /// memory-growth penalties, so a progressively tighter reduction ratio is
+    /// required to keep partial aggregation enabled.
+    fn effective_ratio_threshold(&self, num_groups: usize) -> f64 {
+        if num_groups >= ADAPTIVE_L3_GROUPS_THRESHOLD {
+            self.probe_ratio_threshold * 0.6
+        } else if num_groups >= ADAPTIVE_L2_GROUPS_THRESHOLD {
+            self.probe_ratio_threshold * 0.8
+        } else {
+            self.probe_ratio_threshold
         }
     }
 
@@ -73,17 +110,41 @@ impl SkipAggregationProbe {
     /// - increments the number of input rows
     /// - replaces the number of groups with the new value
     /// - on `probe_rows_threshold` exceeded calculates
-    ///   aggregation ratio and sets `should_skip` flag
+    ///   aggregation ratio (with cost-based cardinality scaling and marginal
+    ///   regime-shift detection) and sets `should_skip` flag
     /// - if `should_skip` is set, locks further state updates
     pub(super) fn update_state(&mut self, input_rows: usize, num_groups: usize) {
         if self.is_locked {
             return;
         }
+        let prev_groups = self.num_groups;
         self.input_rows += input_rows;
         self.num_groups = num_groups;
         if self.input_rows >= self.probe_rows_threshold {
-            self.should_skip = self.num_groups as f64 / self.input_rows as f64
-                > self.probe_ratio_threshold;
+            let cumulative_ratio = self.num_groups as f64 / self.input_rows as f64;
+            let effective_threshold = self.effective_ratio_threshold(self.num_groups);
+            let cumulative_exceeded = cumulative_ratio > effective_threshold;
+
+            // Track consecutive high-cardinality batches once the table is
+            // already large, catching sorted/clustered regime shifts early.
+            if self.num_groups >= ADAPTIVE_L2_GROUPS_THRESHOLD
+                && input_rows >= ADAPTIVE_MIN_MARGINAL_BATCH_ROWS
+            {
+                let delta_groups = num_groups.saturating_sub(prev_groups);
+                let marginal_ratio = delta_groups as f64 / input_rows as f64;
+                if marginal_ratio > self.probe_ratio_threshold {
+                    self.consecutive_high_marginal_batches =
+                        self.consecutive_high_marginal_batches.saturating_add(1);
+                } else {
+                    self.consecutive_high_marginal_batches = 0;
+                }
+            } else {
+                self.consecutive_high_marginal_batches = 0;
+            }
+
+            self.should_skip = cumulative_exceeded
+                || self.consecutive_high_marginal_batches
+                    >= ADAPTIVE_CONSECUTIVE_MARGINAL_BATCHES;
             // Set is_locked to true only if we have decided to skip, otherwise we can try to skip
             // during processing the next record_batch.
             self.is_locked = self.should_skip;
@@ -286,6 +347,40 @@ mod tests {
         assert!(
             !probe.should_skip(),
             "ratio == threshold should not trigger skip (boundary is exclusive)"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_cost_based_skip_at_high_cardinality() {
+        let mut probe = SkipAggregationProbe::new(100_000, 0.5, metrics::Count::new());
+
+        // 160,000 rows, 70,000 groups: cumulative ratio = 0.4375 <= 0.5,
+        // but above L2 threshold (65,536) the effective threshold is 0.5 * 0.8 = 0.40.
+        probe.update_state(160_000, 70_000);
+        assert!(
+            probe.should_skip(),
+            "high-cardinality table exceeding L2 cost-based threshold should skip"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_marginal_regime_shift_triggers_after_two_batches() {
+        let mut probe = SkipAggregationProbe::new(100_000, 0.5, metrics::Count::new());
+
+        // Large low-cardinality prefix: 1,000,000 rows, 65,000 groups (ratio 0.065).
+        probe.update_state(1_000_000, 65_000);
+        assert!(!probe.should_skip());
+
+        // Batch 1 of high-cardinality regime: +8,192 rows, +7,000 new groups (marginal 0.85 > 0.5).
+        // Hysteresis requires 2 consecutive batches.
+        probe.update_state(8_192, 72_000);
+        assert!(!probe.should_skip());
+
+        // Batch 2 of high-cardinality regime: +8,192 rows, +7,000 new groups.
+        probe.update_state(8_192, 79_000);
+        assert!(
+            probe.should_skip(),
+            "two consecutive high-cardinality batches should trigger adaptive skip"
         );
     }
 }

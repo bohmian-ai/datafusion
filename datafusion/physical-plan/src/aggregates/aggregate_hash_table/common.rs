@@ -121,6 +121,11 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
     /// Maximum rows per emitted output batch, from config `batch_size`.
     pub(super) batch_size: usize,
 
+    /// Optional frozen-group limit for unordered `GROUP BY ... LIMIT n` with
+    /// aggregates: once this many distinct groups are present, unseen keys are
+    /// ignored while existing groups continue to accumulate all matching rows.
+    pub(super) frozen_groups_limit: Option<usize>,
+
     /// Lifecycle-specific state: building stage / outputting stage.
     pub(super) state: AggregateHashTableState,
 
@@ -179,6 +184,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             output_schema,
             state_schema,
             batch_size,
+            frozen_groups_limit: agg.frozen_groups_limit(),
             state: AggregateHashTableState::Building(AggregateHashTableBuffer {
                 group_by: Arc::clone(agg.group_by()),
                 group_values,
@@ -231,6 +237,15 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         aggregate_fn: AggregateBatchFn,
         accumulator_phase: AccumulatorPhase,
     ) -> Result<()> {
+        if let Some(max_groups) = self.frozen_groups_limit {
+            return self.aggregate_batch_limited_groups(
+                batch,
+                max_groups,
+                aggregate_fn,
+                accumulator_phase,
+            );
+        }
+
         let evaluated_batch = self.evaluate_batch(batch)?;
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
@@ -261,6 +276,116 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 Ok::<(), datafusion_common::DataFusionError>(())
             })?;
         }
+
+        Ok(())
+    }
+
+    /// Aggregates one batch under [`Self::frozen_groups_limit`]: evaluates group
+    /// keys first, probes/inserts up to `max_groups`, and only evaluates and
+    /// updates accumulators for rows belonging to the retained groups.
+    fn aggregate_batch_limited_groups(
+        &mut self,
+        batch: &RecordBatch,
+        max_groups: usize,
+        aggregate_fn: AggregateBatchFn,
+        accumulator_phase: AccumulatorPhase,
+    ) -> Result<()> {
+        let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
+        let group_by_metrics = self.group_by_metrics.clone();
+        let state = self.state.building_mut();
+
+        let grouping_set_args = group_by_metrics
+            .time_group_key_preparation(|| evaluate_group_by(&state.group_by, batch))?;
+        debug_assert_eq!(grouping_set_args.len(), 1);
+        let group_values = &grouping_set_args[0];
+
+        let has_skipped = group_by_metrics.time_group_key_preparation(|| {
+            state.group_values.intern_limited(
+                group_values,
+                &mut state.batch_group_indices,
+                max_groups,
+            )
+        })?;
+
+        let total_num_groups = state.group_values.len();
+
+        if !has_skipped {
+            let accumulator_args = group_by_metrics.time_aggregate_arguments(|| {
+                state
+                    .accumulators
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(idx, acc)| {
+                        self.aggregate_argument_metrics
+                            .time(idx, || acc.evaluate_compacted_args(batch))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let group_indices = &state.batch_group_indices;
+            group_by_metrics.time_aggregation(|| {
+                for (idx, (acc, values)) in state
+                    .accumulators
+                    .iter_mut()
+                    .zip(accumulator_args.iter())
+                    .enumerate()
+                {
+                    accumulator_metrics.time(idx, accumulator_phase, || {
+                        aggregate_fn(acc, values, group_indices, total_num_groups)
+                    })?;
+                }
+                Ok::<(), datafusion_common::DataFusionError>(())
+            })?;
+            return Ok(());
+        }
+
+        // Compact only the rows that matched one of the frozen groups.
+        let mut matched_rows: Vec<u32> = Vec::new();
+        let mut matched_groups: Vec<usize> = Vec::new();
+        for (row, &g) in state.batch_group_indices.iter().enumerate() {
+            if g != usize::MAX {
+                matched_rows.push(row as u32);
+                matched_groups.push(g);
+            }
+        }
+
+        if matched_rows.is_empty() {
+            return Ok(());
+        }
+
+        let take_indices = arrow::array::UInt32Array::from(matched_rows);
+        let filtered_columns = batch
+            .columns()
+            .iter()
+            .map(|col| arrow::compute::take(col.as_ref(), &take_indices, None))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let filtered_batch =
+            RecordBatch::try_new(batch.schema(), filtered_columns)?;
+
+        let accumulator_args = group_by_metrics.time_aggregate_arguments(|| {
+            state
+                .accumulators
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, acc)| {
+                    self.aggregate_argument_metrics
+                        .time(idx, || acc.evaluate_compacted_args(&filtered_batch))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+
+        group_by_metrics.time_aggregation(|| {
+            for (idx, (acc, values)) in state
+                .accumulators
+                .iter_mut()
+                .zip(accumulator_args.iter())
+                .enumerate()
+            {
+                accumulator_metrics.time(idx, accumulator_phase, || {
+                    aggregate_fn(acc, values, &matched_groups, total_num_groups)
+                })?;
+            }
+            Ok::<(), datafusion_common::DataFusionError>(())
+        })?;
 
         Ok(())
     }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties,
     ReplaceChildrenOptions,
@@ -106,38 +107,65 @@ impl LimitedDistinctAggregation {
             return Ok(Transformed::no(plan));
         }
 
-        let Some(final_agg) = input.downcast_ref::<AggregateExec>() else {
-            return Ok(Transformed::no(plan));
-        };
-        let Some(partial_agg) = final_agg.input().downcast_ref::<AggregateExec>() else {
+        // Allow an optional 1-to-1 ProjectionExec between Limit and AggregateExec.
+        let (projection, agg_node) =
+            if let Some(proj) = input.downcast_ref::<ProjectionExec>() {
+                (Some(proj), proj.input())
+            } else {
+                (None, input)
+            };
+
+        let Some(final_agg) = agg_node.downcast_ref::<AggregateExec>() else {
             return Ok(Transformed::no(plan));
         };
 
-        // Step 2: Verify partial/final aggregate is compatible, then apply optimization
-        if !final_agg.matches_partial(partial_agg) {
-            return Ok(Transformed::no(plan));
+        // Case A: Unordered DISTINCT / GROUP BY without aggregates (`DistinctLimit`),
+        // which can stop both Final and Partial early once `limit` groups exist.
+        if projection.is_none()
+            && let Some(partial_agg) = final_agg.input().downcast_ref::<AggregateExec>()
+            && final_agg.matches_partial(partial_agg)
+            && let (Some(final_opt), Some(partial_opt)) = (
+                final_agg.clone().try_optimize_distinct_soft_limit(limit),
+                partial_agg.clone().try_optimize_distinct_soft_limit(limit),
+            )
+            && (final_opt.transformed || partial_opt.transformed)
+        {
+            let new_final = Arc::new(final_opt.data).replace_children(
+                vec![Arc::new(partial_opt.data)],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            return plan
+                .replace_children(
+                    vec![new_final],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .map(Transformed::yes);
         }
 
-        // Validate both stages before replacing either one.
-        let (Some(final_agg), Some(partial_agg)) = (
-            final_agg.clone().try_optimize_distinct_soft_limit(limit),
-            partial_agg.clone().try_optimize_distinct_soft_limit(limit),
-        ) else {
-            return Ok(Transformed::no(plan));
-        };
-        if !final_agg.transformed && !partial_agg.transformed {
-            return Ok(Transformed::no(plan));
+        // Case B: Unordered GROUP BY with aggregates (`LimitedGroups`), e.g.
+        // `SELECT k, COUNT(*) FROM t GROUP BY k LIMIT N`. Only the Final/Single
+        // stage freezes its group set at `limit` while continuing to accumulate
+        // every matching row so aggregate values stay 100% exact.
+        if let Some(final_opt) = final_agg.clone().try_optimize_limited_groups(limit)
+            && final_opt.transformed
+        {
+            let new_child: Arc<dyn ExecutionPlan> = if projection.is_some() {
+                Arc::clone(input).replace_children(
+                    vec![Arc::new(final_opt.data)],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?
+            } else {
+                Arc::new(final_opt.data)
+            };
+            return plan
+                .replace_children(
+                    vec![new_child],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .map(Transformed::yes);
         }
 
-        let input = Arc::new(final_agg.data).replace_children(
-            vec![Arc::new(partial_agg.data)],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )?;
-        plan.replace_children(
-            vec![input],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )
-        .map(Transformed::yes)
+        Ok(Transformed::no(plan))
     }
 }
 

@@ -16,7 +16,7 @@ mod row;
 pub use row::GroupValuesRows;
 mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
-use multi_group_by::{GroupValuesClustered, GroupValuesColumn};
+use multi_group_by::{GroupValuesClustered, GroupValuesColumn, GroupValuesTwoPrimitive};
 
 pub(crate) use single_group_by::primitive::{GroupValuesPrimitive, HashValue};
 
@@ -83,6 +83,25 @@ pub trait GroupValues: Send {
     /// assigned. If a row has a new value, the next available group id is
     /// assigned.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
+
+    /// Interns `cols` into `groups` while capping the total number of distinct
+    /// groups at `max_groups`.
+    ///
+    /// Once `self.len() >= max_groups`, rows matching an existing group receive
+    /// its group id while unseen keys are assigned `usize::MAX` without
+    /// inserting new groups. Returns `true` if any row was assigned `usize::MAX`.
+    ///
+    /// Implementations that do not override this method fall back to
+    /// [`Self::intern`] and return `false`.
+    fn intern_limited(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        _max_groups: usize,
+    ) -> Result<bool> {
+        self.intern(cols, groups)?;
+        Ok(false)
+    }
 
     /// Returns the number of bytes of memory used by this [`GroupValues`].
     ///
@@ -194,6 +213,10 @@ pub fn new_group_values(
             }
             _ => {}
         }
+    }
+
+    if GroupValuesTwoPrimitive::supports_schema(schema.as_ref()) {
+        return Ok(Box::new(GroupValuesTwoPrimitive::new(schema)));
     }
 
     if multi_group_by::supported_schema(schema.as_ref()) {

@@ -78,6 +78,70 @@ impl AggregateExec {
         Some(Transformed::yes(self))
     }
 
+    /// Try to freeze the group set at `limit` distinct groups for an unordered
+    /// `GROUP BY ... LIMIT n` aggregation with aggregate expressions.
+    ///
+    /// Unlike [`Self::try_optimize_distinct_soft_limit`], this does **not** stop
+    /// reading input early: every partition in `Final`, `FinalPartitioned`,
+    /// `Single`, or `SinglePartitioned` mode receives all rows for its keys and
+    /// continues accumulating matching rows for the frozen groups so that every
+    /// aggregate value is 100% exact while bounding the hash table to `limit`
+    /// groups.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_optimize_limited_groups(
+        mut self,
+        limit: usize,
+    ) -> Option<Transformed<Self>> {
+        if !matches!(
+            self.mode,
+            AggregateMode::Final
+                | AggregateMode::FinalPartitioned
+                | AggregateMode::Single
+                | AggregateMode::SinglePartitioned
+        ) {
+            return None;
+        }
+        if self.group_by().is_empty()
+            || self.group_by().has_grouping_set()
+            || self.aggr_expr().is_empty()
+            || self.group_clustering_mode != GroupClusteringMode::None
+            || self.properties().output_ordering().is_some()
+        {
+            return None;
+        }
+        if let Some(OrderingRequirements::Hard(_)) =
+            self.required_input_ordering().swap_remove(0)
+        {
+            return None;
+        }
+        if !matches!(
+            self.kind,
+            AggregateKind::General { .. } | AggregateKind::LimitedGroups { .. }
+        ) {
+            return None;
+        }
+        if limit == 0
+            || self
+                .frozen_groups_limit()
+                .is_some_and(|existing| existing <= limit)
+        {
+            return Some(Transformed::no(self));
+        }
+        self.kind = AggregateKind::LimitedGroups {
+            group_by: Arc::clone(self.group_by()),
+            aggr_expr: self.clone_aggr_exprs(),
+            filter_expr: self.clone_filter_exprs(),
+            limit,
+        };
+        Some(Transformed::yes(self))
+    }
+
     /// Returns whether this is a compatible partial/final aggregation pair.
     ///
     /// # Public Only for Internal Use:
@@ -319,6 +383,24 @@ impl AggregateExec {
                 group_by: Arc::clone(group_by),
                 limit: *limit,
             },
+            (
+                AggregateKind::LimitedGroups { limit, .. },
+                AggregateKind::General {
+                    group_by,
+                    aggr_expr,
+                    filter_expr,
+                },
+            ) if combined.group_clustering_mode == GroupClusteringMode::None => {
+                AggregateKind::LimitedGroups {
+                    group_by: Arc::clone(group_by),
+                    aggr_expr: Arc::clone(aggr_expr),
+                    filter_expr: Arc::clone(filter_expr),
+                    limit: *limit,
+                }
+            }
+            (AggregateKind::LimitedGroups { .. }, AggregateKind::General { .. }) => {
+                combined.kind
+            }
             // Not possible in the default optimizer pipeline
             _ => return Ok(Transformed::no(plan)),
         };
@@ -346,7 +428,8 @@ impl AggregateExec {
         let aggr_expr = aggr_expr.into();
         let mut new = self.clone();
         match &mut new.kind {
-            AggregateKind::General { aggr_expr: old, .. } => *old = aggr_expr,
+            AggregateKind::General { aggr_expr: old, .. }
+            | AggregateKind::LimitedGroups { aggr_expr: old, .. } => *old = aggr_expr,
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. }
                 if aggr_expr.is_empty() => {}
             // Ordering optimization can revisit an existing TopK with the

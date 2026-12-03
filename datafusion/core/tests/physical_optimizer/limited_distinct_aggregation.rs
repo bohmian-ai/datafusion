@@ -651,3 +651,58 @@ fn test_has_filter() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_limited_groups_with_count_preserves_exact_aggregates() -> Result<()> {
+    // ClickBench Q17 shape: `GROUP BY k1, k2 LIMIT 10` with `COUNT(*)` and `SUM(...)`.
+    // Every returned group MUST have its exact full-table aggregate values even when
+    // additional rows for those groups arrive late in the stream after the group set freezes.
+    let cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(64);
+    let ctx = SessionContext::new_with_config(cfg);
+
+    // 100 distinct keys repeated 5 times each across 500 rows (each key's true COUNT(*) = 5,
+    // SUM(v) = 5 * key).
+    let df = ctx
+        .sql(
+            "SELECT k1, k2, COUNT(*) AS cnt, SUM(k1) AS total \
+             FROM (SELECT (value % 100) AS k1, CAST(value % 100 AS VARCHAR) AS k2 \
+                   FROM generate_series(1, 500)) t \
+             GROUP BY k1, k2 \
+             LIMIT 10",
+        )
+        .await?;
+    let batches = df.collect().await?;
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 10);
+
+    for batch in &batches {
+        let k1s = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        let cnts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        let totals = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let k = k1s.value(row);
+            assert_eq!(cnts.value(row), 5, "exact COUNT(*) required for key {k}");
+            assert_eq!(
+                totals.value(row),
+                5 * k,
+                "exact SUM required for key {k}"
+            );
+        }
+    }
+
+    Ok(())
+}

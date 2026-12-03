@@ -3,22 +3,62 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::PhysicalExpr;
+use crate::expressions::Literal;
+use arrow::array::{Array, AsArray, BooleanArray, BooleanBufferBuilder};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, assert_or_internal_err};
+use datafusion_common::{Result, ScalarValue, assert_or_internal_err};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::apply_cmp;
+use memchr::memmem::Finder;
 use std::hash::Hash;
 use std::sync::Arc;
 
+/// Precompiled SIMD substring finder for constant case-sensitive `LIKE '%substr%'`
+/// (and `NOT LIKE '%substr%'`) patterns without escape characters or inner wildcards.
+#[derive(Debug)]
+struct ContainsPattern {
+    finder: Finder<'static>,
+    needle_len: usize,
+}
+
+impl ContainsPattern {
+    /// Attempts to compile `pattern` into a [`ContainsPattern`] when it is a
+    /// pure `%substr%` literal (no `_`, `\`, or interior `%`).
+    fn try_from_expr(case_insensitive: bool, pattern: &Arc<dyn PhysicalExpr>) -> Option<Self> {
+        if case_insensitive {
+            return None;
+        }
+        let lit = pattern.downcast_ref::<Literal>()?;
+        let pat = match lit.value() {
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::Utf8View(Some(s))
+            | ScalarValue::LargeUtf8(Some(s)) => s.as_str(),
+            _ => return None,
+        };
+        let inner = pat.strip_prefix('%')?.strip_suffix('%')?;
+        if inner.contains(['%', '_', '\\']) {
+            return None;
+        }
+        Some(Self {
+            finder: Finder::new(inner.as_bytes()).into_owned(),
+            needle_len: inner.len(),
+        })
+    }
+}
+
 // Like expression
-#[derive(Debug, Eq)]
+#[derive(Debug)]
 pub struct LikeExpr {
     negated: bool,
     case_insensitive: bool,
     expr: Arc<dyn PhysicalExpr>,
     pattern: Arc<dyn PhysicalExpr>,
+    /// Optional precompiled `memchr::memmem` finder for constant `'%substr%'` patterns.
+    contains_pattern: Option<ContainsPattern>,
 }
+
+impl Eq for LikeExpr {}
 
 // Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
 impl PartialEq for LikeExpr {
@@ -46,11 +86,13 @@ impl LikeExpr {
         expr: Arc<dyn PhysicalExpr>,
         pattern: Arc<dyn PhysicalExpr>,
     ) -> Self {
+        let contains_pattern = ContainsPattern::try_from_expr(case_insensitive, &pattern);
         Self {
             negated,
             case_insensitive,
             expr,
             pattern,
+            contains_pattern,
         }
     }
 
@@ -102,6 +144,35 @@ impl PhysicalExpr for LikeExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let lhs = self.expr.evaluate(batch)?;
+        if let Some(contains) = &self.contains_pattern
+            && let ColumnarValue::Array(ref arr) = lhs
+            && arr.data_type() == &DataType::Utf8View
+        {
+            let sv = arr.as_string_view();
+            let len = sv.len();
+            let needle_len = contains.needle_len;
+            let negated = self.negated;
+            let mut builder = BooleanBufferBuilder::new(len);
+            if needle_len == 0 {
+                // `LIKE '%%'` matches every non-null string.
+                builder.append_n(len, !negated);
+            } else {
+                let views = sv.views();
+                let finder = &contains.finder;
+                for (i, &view) in views.iter().enumerate() {
+                    let str_len = view as u32 as usize;
+                    if str_len < needle_len {
+                        builder.append(negated);
+                    } else {
+                        let matched = finder.find(sv.value(i).as_bytes()).is_some();
+                        builder.append(matched ^ negated);
+                    }
+                }
+            }
+            let result = BooleanArray::new(builder.finish(), sv.nulls().cloned());
+            return Ok(ColumnarValue::Array(Arc::new(result)));
+        }
+
         let rhs = self.pattern.evaluate(batch)?;
         match (self.negated, self.case_insensitive) {
             (false, false) => apply_cmp(Operator::LikeMatch, &lhs, &rhs),
@@ -145,6 +216,7 @@ impl PhysicalExpr for LikeExpr {
             case_insensitive,
             expr,
             pattern,
+            contains_pattern: _,
         } = self;
 
         Ok(Some(protobuf::PhysicalExprNode {
@@ -331,6 +403,95 @@ mod test {
         // fmt_sql format
         let sql_string = fmt_sql(expr.as_ref()).to_string();
         assert_eq!(sql_string, "a LIKE b");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_utf8_view_contains_memmem_fast_path() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("url", DataType::Utf8View, true)]);
+        let urls = StringViewArray::from(vec![
+            Some("https://www.google.com/search?q=wyrd"),
+            Some("https://example.com/short"),
+            Some("goo"), // shorter than needle
+            None,
+            Some("google"),
+            Some("https://maps.google.co.uk/test"),
+            Some(""),
+        ]);
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(urls)])?;
+
+        // Positive LIKE '%google%'
+        let like_expr = like(
+            false,
+            false,
+            col("url", &schema)?,
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+                "%google%".to_string(),
+            )))),
+            &schema,
+        )?;
+        let res = like_expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(
+            as_boolean_array(&res)?,
+            &BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+            ])
+        );
+
+        // Negated NOT LIKE '%.google.%'
+        let not_like_expr = like(
+            true,
+            false,
+            col("url", &schema)?,
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+                "%.google.%".to_string(),
+            )))),
+            &schema,
+        )?;
+        let res = not_like_expr
+            .evaluate(&batch)?
+            .into_array(batch.num_rows())?;
+        assert_eq!(
+            as_boolean_array(&res)?,
+            &BooleanArray::from(vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(false),
+                Some(true),
+            ])
+        );
+
+        // Degenerate '%%' matches every non-null string
+        let any_expr = like(
+            false,
+            false,
+            col("url", &schema)?,
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some("%%".to_string())))),
+            &schema,
+        )?;
+        let res = any_expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(
+            as_boolean_array(&res)?,
+            &BooleanArray::from(vec![
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+            ])
+        );
 
         Ok(())
     }

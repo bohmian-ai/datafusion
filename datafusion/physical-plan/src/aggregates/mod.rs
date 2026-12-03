@@ -842,6 +842,16 @@ enum AggregateKind {
         group_by: Arc<PhysicalGroupBy>,
         limit: usize,
     },
+    /// Unordered `GROUP BY ... LIMIT n` with aggregate expressions (no HAVING):
+    /// final/single stages freeze the group set once `limit` distinct groups are
+    /// present and continue accumulating all matching rows for those groups so
+    /// every aggregate value remains exact while bounding hash-table size to `limit`.
+    LimitedGroups {
+        group_by: Arc<PhysicalGroupBy>,
+        aggr_expr: Arc<[Arc<AggregateFunctionExpr>]>,
+        filter_expr: Arc<[Option<Arc<dyn PhysicalExpr>>]>,
+        limit: usize,
+    },
     /// See [`AggregateExec::try_optimize_topk`] for details.
     TopKMinMax {
         group_by: Arc<PhysicalGroupBy>,
@@ -1165,7 +1175,7 @@ impl AggregateExec {
     /// Get the limit options (if set)
     pub fn limit_options(&self) -> Option<LimitOptions> {
         match &self.kind {
-            AggregateKind::General { .. } => None,
+            AggregateKind::General { .. } | AggregateKind::LimitedGroups { .. } => None,
             AggregateKind::DistinctLimit { limit, .. } => Some(LimitOptions::new(*limit)),
             AggregateKind::TopKMinMax {
                 limit, descending, ..
@@ -1173,6 +1183,15 @@ impl AggregateExec {
             | AggregateKind::TopKDistinct {
                 limit, descending, ..
             } => Some(LimitOptions::new_with_order(*limit, *descending)),
+        }
+    }
+
+    /// Returns the frozen-groups limit when this aggregate is specialized as
+    /// [`AggregateKind::LimitedGroups`].
+    pub(crate) fn frozen_groups_limit(&self) -> Option<usize> {
+        match &self.kind {
+            AggregateKind::LimitedGroups { limit, .. } => Some(*limit),
+            _ => None,
         }
     }
 
@@ -1186,6 +1205,7 @@ impl AggregateExec {
         match &self.kind {
             AggregateKind::General { group_by, .. }
             | AggregateKind::DistinctLimit { group_by, .. }
+            | AggregateKind::LimitedGroups { group_by, .. }
             | AggregateKind::TopKMinMax { group_by, .. }
             | AggregateKind::TopKDistinct { group_by, .. } => group_by,
         }
@@ -1196,6 +1216,7 @@ impl AggregateExec {
         match &mut self.kind {
             AggregateKind::General { group_by, .. }
             | AggregateKind::DistinctLimit { group_by, .. }
+            | AggregateKind::LimitedGroups { group_by, .. }
             | AggregateKind::TopKMinMax { group_by, .. }
             | AggregateKind::TopKDistinct { group_by, .. } => group_by,
         }
@@ -1209,7 +1230,8 @@ impl AggregateExec {
     /// Aggregate expressions
     pub fn aggr_expr(&self) -> &[Arc<AggregateFunctionExpr>] {
         match &self.kind {
-            AggregateKind::General { aggr_expr, .. } => aggr_expr,
+            AggregateKind::General { aggr_expr, .. }
+            | AggregateKind::LimitedGroups { aggr_expr, .. } => aggr_expr,
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 &[]
             }
@@ -1222,7 +1244,8 @@ impl AggregateExec {
     /// FILTER (WHERE clause) expression for each aggregate expression
     pub fn filter_expr(&self) -> &[Option<Arc<dyn PhysicalExpr>>] {
         match &self.kind {
-            AggregateKind::General { filter_expr, .. } => filter_expr,
+            AggregateKind::General { filter_expr, .. }
+            | AggregateKind::LimitedGroups { filter_expr, .. } => filter_expr,
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 &[]
             }
@@ -1232,7 +1255,8 @@ impl AggregateExec {
 
     fn clone_aggr_exprs(&self) -> Arc<[Arc<AggregateFunctionExpr>]> {
         match &self.kind {
-            AggregateKind::General { aggr_expr, .. } => Arc::clone(aggr_expr),
+            AggregateKind::General { aggr_expr, .. }
+            | AggregateKind::LimitedGroups { aggr_expr, .. } => Arc::clone(aggr_expr),
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 Arc::from([])
             }
@@ -1244,7 +1268,8 @@ impl AggregateExec {
 
     fn clone_filter_exprs(&self) -> Arc<[Option<Arc<dyn PhysicalExpr>>]> {
         match &self.kind {
-            AggregateKind::General { filter_expr, .. } => Arc::clone(filter_expr),
+            AggregateKind::General { filter_expr, .. }
+            | AggregateKind::LimitedGroups { filter_expr, .. } => Arc::clone(filter_expr),
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 Arc::from([])
             }
@@ -2187,6 +2212,9 @@ impl ExecutionPlan for AggregateExec {
                     AggregateKind::General { .. } => None,
                     AggregateKind::DistinctLimit { limit, .. } => {
                         me.clone().try_optimize_distinct_soft_limit(*limit)
+                    }
+                    AggregateKind::LimitedGroups { limit, .. } => {
+                        me.clone().try_optimize_limited_groups(*limit)
                     }
                     AggregateKind::TopKMinMax {
                         aggr_expr,

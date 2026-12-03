@@ -115,6 +115,175 @@ impl ArrowBytesViewSet {
 /// Max size of the in-progress buffer before flushing to completed buffers
 const BYTE_VIEW_MAX_BLOCK_SIZE: usize = 2 * 1024 * 1024;
 
+/// Number of distinct non-null entries at which [`ArrowBytesViewMap`] promotes
+/// from a single flat hash table to 256 radix-partitioned sub-tables.
+const TWO_LEVEL_THRESHOLD: usize = 65_536;
+
+/// Number of radix buckets used in two-level mode (top 8 hash bits).
+const NUM_BUCKETS: usize = 256;
+
+/// Bit shift to extract the top 8 bits of a 64-bit hash as a bucket index.
+const BUCKET_SHIFT: u32 = 56;
+
+/// Odd Fibonacci hashing multiplier used to remix a 64-bit hash for two-level
+/// sub-tables so that hashbrown's top-7-bit H2 SIMD tag retains full entropy
+/// after the top 8 bits select the radix bucket.
+const TWO_LEVEL_HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline]
+fn two_level_bucket(hash: u64) -> usize {
+    (hash >> BUCKET_SHIFT) as usize
+}
+
+#[inline]
+fn two_level_sub_hash(hash: u64) -> u64 {
+    hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
+}
+
+/// Adaptive single-level / two-level radix-partitioned hash table backing
+/// [`ArrowBytesViewMap`].
+///
+/// Low-cardinality workloads stay on a single [`hashbrown::hash_table::HashTable`]
+/// with zero extra indirection. Once the entry count reaches
+/// [`TWO_LEVEL_THRESHOLD`], entries are partitioned into [`NUM_BUCKETS`]
+/// independent sub-tables by the top 8 bits of their hash, keeping per-bucket
+/// tables cache-resident and avoiding large contiguous rehash spikes.
+enum BytesViewTable<V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    /// Single flat hash table used below [`TWO_LEVEL_THRESHOLD`].
+    Single(hashbrown::hash_table::HashTable<Entry<V>>),
+    /// 256 radix-partitioned sub-tables indexed by the top 8 bits of `Entry::hash`.
+    TwoLevel {
+        buckets: Box<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]>,
+        len: usize,
+    },
+}
+
+impl<V> BytesViewTable<V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    /// Creates a single-level table pre-allocated for `capacity` entries.
+    fn with_capacity(capacity: usize) -> Self {
+        Self::Single(hashbrown::hash_table::HashTable::with_capacity(capacity))
+    }
+
+    /// Returns the total number of entries across all tables.
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(table) => table.len(),
+            Self::TwoLevel { len, .. } => *len,
+        }
+    }
+
+    /// Returns `true` if no entries are stored.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the total slot capacity across all underlying tables.
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Single(table) => table.capacity(),
+            Self::TwoLevel { buckets, .. } => {
+                buckets.iter().map(hashbrown::hash_table::HashTable::capacity).sum()
+            }
+        }
+    }
+
+    /// Returns `true` if the table has promoted to two-level radix mode.
+    #[cfg(test)]
+    fn is_two_level(&self) -> bool {
+        matches!(self, Self::TwoLevel { .. })
+    }
+
+    /// Returns the total heap allocation size in bytes.
+    fn allocation_size(&self) -> usize {
+        match self {
+            Self::Single(table) => table.allocation_size(),
+            Self::TwoLevel { buckets, .. } => {
+                size_of::<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]>()
+                    + buckets.iter().map(|b| b.allocation_size()).sum::<usize>()
+            }
+        }
+    }
+
+    /// Looks up an entry by its 64-bit `hash` and equality predicate.
+    #[inline]
+    fn find(&self, hash: u64, eq: impl FnMut(&Entry<V>) -> bool) -> Option<&Entry<V>> {
+        match self {
+            Self::Single(table) => table.find(hash, eq),
+            Self::TwoLevel { buckets, .. } => {
+                let bucket = &buckets[two_level_bucket(hash)];
+                bucket.find(two_level_sub_hash(hash), eq)
+            }
+        }
+    }
+
+    /// Inserts a unique entry, promoting to two-level mode when reaching
+    /// [`TWO_LEVEL_THRESHOLD`].
+    #[inline]
+    fn insert_unique(&mut self, hash: u64, entry: Entry<V>) {
+        match self {
+            Self::Single(table) => {
+                table.insert_unique(hash, entry, |h| h.hash);
+                if table.len() >= TWO_LEVEL_THRESHOLD {
+                    self.promote_to_two_level();
+                }
+            }
+            Self::TwoLevel { buckets, len } => {
+                let bucket = &mut buckets[two_level_bucket(hash)];
+                bucket.insert_unique(two_level_sub_hash(hash), entry, |h| {
+                    two_level_sub_hash(h.hash)
+                });
+                *len += 1;
+            }
+        }
+    }
+
+    /// Migrates all entries from the single flat table into 256 radix buckets.
+    #[cold]
+    fn promote_to_two_level(&mut self) {
+        let old = std::mem::replace(
+            self,
+            Self::Single(hashbrown::hash_table::HashTable::new()),
+        );
+        let Self::Single(mut table) = old else {
+            *self = old;
+            return;
+        };
+
+        let len = table.len();
+        let per_bucket_cap = (len / NUM_BUCKETS).max(16);
+        let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
+        for _ in 0..NUM_BUCKETS {
+            buckets_vec.push(hashbrown::hash_table::HashTable::with_capacity(
+                per_bucket_cap,
+            ));
+        }
+        let mut buckets: Box<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]> =
+            buckets_vec
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("NUM_BUCKETS tables constructed");
+
+        for entry in table.drain() {
+            let bucket = &mut buckets[two_level_bucket(entry.hash)];
+            bucket.insert_unique(two_level_sub_hash(entry.hash), entry, |h| {
+                two_level_sub_hash(h.hash)
+            });
+        }
+
+        *self = Self::TwoLevel { buckets, len };
+    }
+}
+
 pub struct ArrowBytesViewMap<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
@@ -122,7 +291,7 @@ where
     /// Should the output be StringView or BinaryView?
     output_type: OutputType,
     /// Underlying hash set for each distinct value
-    map: hashbrown::hash_table::HashTable<Entry<V>>,
+    map: BytesViewTable<V>,
     /// Hash table capacity to re-create the map with in [`Self::take`], so a
     /// map built with [`Self::with_capacity`] keeps its pre-allocation when it
     /// is emptied and reused
@@ -173,7 +342,7 @@ where
     pub fn with_capacity(output_type: OutputType, map_capacity: usize) -> Self {
         Self {
             output_type,
-            map: hashbrown::hash_table::HashTable::with_capacity(map_capacity),
+            map: BytesViewTable::with_capacity(map_capacity),
             initial_map_capacity: map_capacity,
             views: Vec::new(),
             in_progress: Vec::new(),
@@ -397,7 +566,7 @@ where
                     payload,
                 };
 
-                self.map.insert_unique(hash, new_header, |h| h.hash);
+                self.map.insert_unique(hash, new_header);
                 payload
             };
             observe_payload_fn(payload);
@@ -1078,5 +1247,96 @@ mod tests {
         test_map.insert(&input); // put it in twice
         let expected_output: ArrayRef = Arc::new(StringViewArray::from(input));
         assert_eq!(&test_map.into_array(), &expected_output);
+    }
+
+    #[test]
+    fn test_two_level_promotion_and_accounting() {
+        let mut map = ArrowBytesViewMap::<usize>::with_capacity(
+            OutputType::Utf8View,
+            INITIAL_MAP_CAPACITY,
+        );
+        assert!(!map.map.is_two_level());
+
+        // Insert 70,000 distinct values (mix of inline <=12B and out-of-line >12B) plus a NULL.
+        let total_distinct = TWO_LEVEL_THRESHOLD + 4_464;
+        let mut values: Vec<Option<String>> = Vec::with_capacity(total_distinct + 1);
+        for i in 0..total_distinct {
+            if i % 2 == 0 {
+                values.push(Some(format!("k{i}")));
+            } else {
+                values.push(Some(format!("https://example.com/path/item-{i:08}")));
+            }
+        }
+        values.push(None);
+
+        let arr: ArrayRef = Arc::new(StringViewArray::from(
+            values.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
+        ));
+
+        let mut next_id = 0usize;
+        let mut first_pass_ids = Vec::with_capacity(values.len());
+        map.insert_if_new(
+            &arr,
+            |_| {
+                let id = next_id;
+                next_id += 1;
+                id
+            },
+            |id| first_pass_ids.push(id),
+        );
+
+        assert!(map.map.is_two_level());
+        assert_eq!(map.non_null_len(), total_distinct);
+        assert_eq!(map.len(), total_distinct + 1);
+        assert_eq!(first_pass_ids, (0..values.len()).collect::<Vec<_>>());
+        let promoted_size = map.size();
+        assert!(promoted_size > total_distinct * size_of::<Entry<usize>>());
+
+        // Second pass over the exact same array must find every entry without inserting.
+        let mut second_pass_ids = Vec::with_capacity(values.len());
+        map.insert_if_new(
+            &arr,
+            |_| panic!("unexpected new entry on duplicate pass"),
+            |id| second_pass_ids.push(id),
+        );
+        assert_eq!(second_pass_ids, first_pass_ids);
+
+        // `keys` preserves exact values by index across inline, out-of-line, and NULL.
+        let sampled = map
+            .keys([0, 1, TWO_LEVEL_THRESHOLD - 1, TWO_LEVEL_THRESHOLD, total_distinct])
+            .unwrap();
+        let sampled = sampled.as_string_view();
+        assert_eq!(sampled.value(0), "k0");
+        assert_eq!(sampled.value(1), "https://example.com/path/item-00000001");
+        assert_eq!(
+            sampled.value(2),
+            format!("https://example.com/path/item-{:08}", TWO_LEVEL_THRESHOLD - 1)
+        );
+        assert_eq!(sampled.value(3), format!("k{TWO_LEVEL_THRESHOLD}"));
+        assert!(sampled.is_null(4));
+
+        // `take` returns the full array in exact insertion order and resets to single-level.
+        let taken = map.take();
+        assert!(!map.map.is_two_level());
+        assert!(map.is_empty());
+        let state = taken.into_state();
+        assert_eq!(state.as_ref(), arr.as_ref());
+
+        // Re-populate past threshold and verify `clear_and_release` releases all buckets.
+        next_id = 0;
+        map.insert_if_new(
+            &arr,
+            |_| {
+                let id = next_id;
+                next_id += 1;
+                id
+            },
+            |_| {},
+        );
+        assert!(map.map.is_two_level());
+        map.clear_and_release();
+        assert!(!map.map.is_two_level());
+        assert!(map.is_empty());
+        assert_eq!(map.size(), 0);
     }
 }
