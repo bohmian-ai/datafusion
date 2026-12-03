@@ -87,9 +87,34 @@ pub(super) fn rewrite_multiple_linear_aggregates(
             continue;
         }
 
+        // If `expr_literal.expr()` is a `CAST(inner AS ...)` and the same
+        // aggregate list already contains `func(inner)` directly (for example
+        // `SUM(col)` on an `Int32` column alongside `SUM(CAST(col AS Int64) + 1)`),
+        // reuse `inner` so CSE merges them into one aggregate instead of
+        // emitting two distinct expressions with colliding `DFSchema` names.
+        let base_expr = match expr_literal.expr() {
+            Expr::Cast(datafusion_expr::Cast { expr: inner, .. })
+                if agg_expr.iter().any(|existing| {
+                    let unaliased = match existing {
+                        Expr::Alias(alias) => alias.expr.as_ref(),
+                        other => other,
+                    };
+                    matches!(
+                        unaliased,
+                        Expr::AggregateFunction(other)
+                            if other.func == agg_function.func
+                                && candidate_linear_param(&other.params) == Some(inner.as_ref())
+                    )
+                }) =>
+            {
+                inner.as_ref()
+            }
+            other => other,
+        };
+
         if let Some(new_agg_function) = agg_function.func.simplify_expr_op_literal(
             agg_function,
-            expr_literal.expr(),
+            base_expr,
             expr_literal.op(),
             expr_literal.lit(),
             expr_literal.arg_is_left(),
