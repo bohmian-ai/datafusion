@@ -63,9 +63,9 @@ impl PhysicalExpr for IsNotNullExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         if let Some(func) = self.arg.downcast_ref::<crate::ScalarFunctionExpr>()
-            && let Some(result) = func.evaluate_is_not_null(batch)
+            && func.supports_is_not_null()
         {
-            return result;
+            return func.evaluate_is_not_null(batch);
         }
         let arg = self.arg.evaluate(batch)?;
         match arg {
@@ -241,6 +241,146 @@ mod tests {
         assert_eq!(display_string, "my_union@0 IS NOT NULL");
         let sql_string = fmt_sql(expr.as_ref()).to_string();
         assert_eq!(sql_string, "my_union IS NOT NULL");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_not_null_evaluates_scalar_args_once() -> Result<()> {
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{
+            ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CounterUdf {
+            calls: Arc<AtomicUsize>,
+            sig: Signature,
+        }
+        impl PartialEq for CounterUdf {
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.calls, &other.calls) && self.sig == other.sig
+            }
+        }
+        impl Eq for CounterUdf {}
+        impl Hash for CounterUdf {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                Arc::as_ptr(&self.calls).hash(state);
+                self.sig.hash(state);
+            }
+        }
+        impl ScalarUDFImpl for CounterUdf {
+            fn name(&self) -> &str {
+                "counter"
+            }
+            fn signature(&self) -> &Signature {
+                &self.sig
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int32)
+            }
+            fn invoke_with_args(
+                &self,
+                args: ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(args.args[0].clone())
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct IdentityUdf {
+            mode: u8, // 0 = unsupported, 1 = fallback None, 2 = fused Some
+            sig: Signature,
+        }
+        impl ScalarUDFImpl for IdentityUdf {
+            fn name(&self) -> &str {
+                "identity"
+            }
+            fn signature(&self) -> &Signature {
+                &self.sig
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int32)
+            }
+            fn supports_is_not_null(&self) -> bool {
+                self.mode != 0
+            }
+            fn invoke_is_not_null(
+                &self,
+                args: &ScalarFunctionArgs,
+            ) -> Option<Result<ColumnarValue>> {
+                match self.mode {
+                    2 => {
+                        let arr = match args.args[0].to_array(args.number_rows) {
+                            Ok(arr) => arr,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        Some(
+                            arrow::compute::is_not_null(&arr)
+                                .map(|b| ColumnarValue::Array(Arc::new(b)))
+                                .map_err(Into::into),
+                        )
+                    }
+                    _ => None,
+                }
+            }
+            fn invoke_with_args(
+                &self,
+                args: ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(args.args[0].clone())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]))],
+        )?;
+        let ret_field = Arc::new(Field::new("r", DataType::Int32, true));
+        let cfg = Arc::new(ConfigOptions::default());
+
+        for mode in [0_u8, 1, 2] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter_udf = Arc::new(ScalarUDF::from(CounterUdf {
+                calls: Arc::clone(&calls),
+                sig: Signature::any(1, Volatility::Volatile),
+            }));
+            let counter_expr: Arc<dyn PhysicalExpr> =
+                Arc::new(crate::ScalarFunctionExpr::new(
+                    "counter",
+                    counter_udf,
+                    vec![col("a", &schema)?],
+                    Arc::clone(&ret_field),
+                    Arc::clone(&cfg),
+                ));
+            let outer_udf = Arc::new(ScalarUDF::from(IdentityUdf {
+                mode,
+                sig: Signature::any(1, Volatility::Immutable),
+            }));
+            let outer_expr: Arc<dyn PhysicalExpr> =
+                Arc::new(crate::ScalarFunctionExpr::new(
+                    "identity",
+                    outer_udf,
+                    vec![counter_expr],
+                    Arc::clone(&ret_field),
+                    Arc::clone(&cfg),
+                ));
+            let expr = is_not_null(outer_expr)?;
+            let actual = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+            assert_eq!(
+                as_boolean_array(&actual)?,
+                &BooleanArray::from(vec![true, false, true]),
+                "mode={mode}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "mode={mode} must evaluate child once"
+            );
+        }
 
         Ok(())
     }

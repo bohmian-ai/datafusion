@@ -379,10 +379,15 @@ impl ScalarUDF {
         self.inner.stored_value(args)
     }
 
+    /// See [`ScalarUDFImpl::supports_is_not_null`].
+    pub fn supports_is_not_null(&self) -> bool {
+        self.inner.supports_is_not_null()
+    }
+
     /// See [`ScalarUDFImpl::invoke_is_not_null`].
     pub fn invoke_is_not_null(
         &self,
-        args: ScalarFunctionArgs,
+        args: &ScalarFunctionArgs,
     ) -> Option<Result<ColumnarValue>> {
         self.inner.invoke_is_not_null(args)
     }
@@ -1238,11 +1243,24 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
+    /// Returns `true` when this UDF may handle `udf(args) IS NOT NULL` via
+    /// [`Self::invoke_is_not_null`].
+    ///
+    /// Returning `false` (the default) lets `IsNotNullExpr` bypass the hook
+    /// without pre-evaluating or cloning arguments.
+    fn supports_is_not_null(&self) -> bool {
+        false
+    }
+
     /// Optional fast-path for `udf(args) IS NOT NULL`, returning a non-null
     /// `Boolean` [`ColumnarValue`] without materializing the full output array.
+    ///
+    /// Called only when [`Self::supports_is_not_null`] returns `true`. Returning
+    /// `None` falls back to [`Self::invoke_with_args`] with the same already-
+    /// evaluated arguments so children are never evaluated twice.
     fn invoke_is_not_null(
         &self,
-        _args: ScalarFunctionArgs,
+        _args: &ScalarFunctionArgs,
     ) -> Option<Result<ColumnarValue>> {
         None
     }
@@ -1441,9 +1459,13 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
         self.inner.stored_value(args)
     }
 
+    fn supports_is_not_null(&self) -> bool {
+        self.inner.supports_is_not_null()
+    }
+
     fn invoke_is_not_null(
         &self,
-        args: ScalarFunctionArgs,
+        args: &ScalarFunctionArgs,
     ) -> Option<Result<ColumnarValue>> {
         self.inner.invoke_is_not_null(args)
     }

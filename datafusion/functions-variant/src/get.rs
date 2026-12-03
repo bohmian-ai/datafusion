@@ -164,9 +164,13 @@ impl ScalarUDFImpl for VariantGet {
             .text_stored_value(args.arg_fields.first()?.data_type())
     }
 
+    fn supports_is_not_null(&self) -> bool {
+        true
+    }
+
     fn invoke_is_not_null(
         &self,
-        args: ScalarFunctionArgs,
+        args: &ScalarFunctionArgs,
     ) -> Option<Result<ColumnarValue>> {
         let rows = args.number_rows;
         let (root, path) = args.args.split_first()?;
@@ -196,6 +200,7 @@ impl ScalarUDFImpl for VariantGet {
         let result = parquet_variant_compute::variant_get_is_not_null(
             &root_array,
             VariantPath::from(steps),
+            self.text,
         )
         .map(|arr| ColumnarValue::Array(Arc::new(arr) as ArrayRef))
         .map_err(|err| {
@@ -702,5 +707,58 @@ mod tests {
             text.iter().collect::<Vec<_>>(),
             vec![Some("x"), Some("7"), None]
         );
+    }
+
+    /// Fused `IS NOT NULL` agrees with ordinary `variant_get` / `variant_get_text`
+    /// validity across explicit JSON `null`, present values, missing paths, and
+    /// SQL-null roots.
+    #[test]
+    fn fused_is_not_null_matches_variant_and_text_semantics() {
+        use arrow::array::BooleanArray;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::ScalarFunctionArgs;
+
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":null}"#),
+            Some(r#"{"a":1}"#),
+            Some(r#"{"b":2}"#),
+            None,
+        ]));
+        let root: ArrayRef = json_to_variant(&json).unwrap().into();
+        let root_field = Arc::new(Field::new("v", root.data_type().clone(), true));
+        let path_field = Arc::new(Field::new("p", DataType::Utf8, false));
+
+        for (text, expected) in [
+            (false, vec![true, true, false, false]),
+            (true, vec![false, true, false, false]),
+        ] {
+            let udf = VariantGet::new(text);
+            assert!(udf.supports_is_not_null());
+            let args = ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Array(Arc::clone(&root)),
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some("a".to_owned()))),
+                ],
+                arg_fields: vec![Arc::clone(&root_field), Arc::clone(&path_field)],
+                number_rows: 4,
+                return_field: Arc::new(Field::new("out", DataType::Boolean, false)),
+                config_options: Arc::new(ConfigOptions::default()),
+            };
+            let fused = udf
+                .invoke_is_not_null(&args)
+                .expect("literal path should fuse")
+                .unwrap()
+                .into_array(4)
+                .unwrap();
+            let ordinary = udf.invoke_with_args(args).unwrap().into_array(4).unwrap();
+            let ordinary_not_null = arrow::compute::is_not_null(&ordinary).unwrap();
+            let expected = BooleanArray::from(expected);
+            assert_eq!(ordinary_not_null, expected, "text={text}");
+            assert_eq!(
+                fused.as_any().downcast_ref::<BooleanArray>().unwrap(),
+                &expected,
+                "text={text}"
+            );
+        }
     }
 }

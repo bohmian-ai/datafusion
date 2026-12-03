@@ -240,37 +240,77 @@ impl ScalarFunctionExpr {
         .then_some(stored)
     }
 
-    /// Evaluates `self(batch) IS NOT NULL` via [`ScalarUDF::invoke_is_not_null`]
-    /// when supported by the underlying UDF.
-    pub fn evaluate_is_not_null(
-        &self,
-        batch: &RecordBatch,
-    ) -> Option<Result<ColumnarValue>> {
-        let args = match self
+    /// Returns `true` when the underlying UDF declares support for fused
+    /// `IS NOT NULL` evaluation.
+    pub fn supports_is_not_null(&self) -> bool {
+        self.fun.supports_is_not_null()
+    }
+
+    /// Evaluates `self(batch) IS NOT NULL`, invoking [`ScalarUDF::invoke_is_not_null`]
+    /// first and falling back to ordinary evaluation on the same already-evaluated
+    /// arguments when the hook returns `None` so children are evaluated once.
+    pub fn evaluate_is_not_null(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let args = self
             .args
             .iter()
             .map(|e| e.evaluate(batch))
-            .collect::<Result<Vec<_>>>()
-        {
-            Ok(args) => args,
-            Err(err) => return Some(Err(err)),
-        };
-        let arg_fields = match self
+            .collect::<Result<Vec<_>>>()?;
+        let arg_fields = self
             .args
             .iter()
             .map(|e| e.return_field(batch.schema_ref()))
-            .collect::<Result<Vec<_>>>()
-        {
-            Ok(fields) => fields,
-            Err(err) => return Some(Err(err)),
-        };
-        self.fun.invoke_is_not_null(ScalarFunctionArgs {
+            .collect::<Result<Vec<_>>>()?;
+        let fn_args = ScalarFunctionArgs {
             args,
             arg_fields,
             number_rows: batch.num_rows(),
             return_field: Arc::clone(&self.return_field),
             config_options: Arc::clone(&self.config_options),
-        })
+        };
+        if let Some(result) = self.fun.invoke_is_not_null(&fn_args) {
+            return result;
+        }
+        let value = self.invoke_evaluated_args(batch.num_rows(), fn_args)?;
+        match value {
+            ColumnarValue::Array(array) => {
+                let is_not_null = arrow::compute::is_not_null(&array)?;
+                Ok(ColumnarValue::Array(Arc::new(is_not_null)))
+            }
+            ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(
+                ScalarValue::Boolean(Some(!scalar.is_null())),
+            )),
+        }
+    }
+
+    fn invoke_evaluated_args(
+        &self,
+        num_rows: usize,
+        fn_args: ScalarFunctionArgs,
+    ) -> Result<ColumnarValue> {
+        let input_empty = fn_args.args.is_empty();
+        let input_all_scalar = fn_args
+            .args
+            .iter()
+            .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+
+        let output = self.fun.invoke_with_args(fn_args)?;
+
+        if let ColumnarValue::Array(array) = &output
+            && array.len() != num_rows
+        {
+            let preserve_scalar = array.len() == 1 && !input_empty && input_all_scalar;
+            return if preserve_scalar {
+                ScalarValue::try_from_array(array, 0).map(ColumnarValue::Scalar)
+            } else {
+                internal_err!(
+                    "UDF {} returned a different number of rows than expected. Expected: {}, Got: {}",
+                    self.name,
+                    num_rows,
+                    array.len()
+                )
+            };
+        }
+        Ok(output)
     }
 
     /// Ask the UDF for input requirements against this schema, validating every
@@ -420,38 +460,16 @@ impl PhysicalExpr for ScalarFunctionExpr {
             .map(|e| e.return_field(batch.schema_ref()))
             .collect::<Result<Vec<_>>>()?;
 
-        let input_empty = args.is_empty();
-        let input_all_scalar = args
-            .iter()
-            .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
-
-        // evaluate the function
-        let output = self.fun.invoke_with_args(ScalarFunctionArgs {
-            args,
-            arg_fields,
-            number_rows: batch.num_rows(),
-            return_field: Arc::clone(&self.return_field),
-            config_options: Arc::clone(&self.config_options),
-        })?;
-
-        if let ColumnarValue::Array(array) = &output
-            && array.len() != batch.num_rows()
-        {
-            // If the arguments are a non-empty slice of scalar values, we can assume that
-            // returning a one-element array is equivalent to returning a scalar.
-            let preserve_scalar = array.len() == 1 && !input_empty && input_all_scalar;
-            return if preserve_scalar {
-                ScalarValue::try_from_array(array, 0).map(ColumnarValue::Scalar)
-            } else {
-                internal_err!(
-                    "UDF {} returned a different number of rows than expected. Expected: {}, Got: {}",
-                    self.name,
-                    batch.num_rows(),
-                    array.len()
-                )
-            };
-        }
-        Ok(output)
+        self.invoke_evaluated_args(
+            batch.num_rows(),
+            ScalarFunctionArgs {
+                args,
+                arg_fields,
+                number_rows: batch.num_rows(),
+                return_field: Arc::clone(&self.return_field),
+                config_options: Arc::clone(&self.config_options),
+            },
+        )
     }
 
     fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
