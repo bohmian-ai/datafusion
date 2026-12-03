@@ -172,13 +172,17 @@ impl Sum {
                         ],
                         NativeType::UInt64,
                     )]),
+                    // Direct Int32 accumulation into Int64 (avoids materializing
+                    // an intermediate Int64 cast buffer for e.g. SUM(LENGTH(...))).
+                    TypeSignature::Coercible(vec![Coercion::new_exact(
+                        TypeSignatureClass::Native(logical_int32()),
+                    )]),
                     // Signed to i64
                     TypeSignature::Coercible(vec![Coercion::new_implicit(
                         TypeSignatureClass::Native(logical_int64()),
                         vec![
                             TypeSignatureClass::Native(logical_int8()),
                             TypeSignatureClass::Native(logical_int16()),
-                            TypeSignatureClass::Native(logical_int32()),
                         ],
                         NativeType::Int64,
                     )]),
@@ -218,7 +222,7 @@ impl AggregateUDFImpl for Sum {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         match &arg_types[0] {
-            DataType::Int64 => Ok(DataType::Int64),
+            DataType::Int32 | DataType::Int64 => Ok(DataType::Int64),
             DataType::UInt64 => Ok(DataType::UInt64),
             DataType::Float64 => Ok(DataType::Float64),
             // In the spark, the result type is DECIMAL(min(38,precision+10), s)
@@ -249,6 +253,14 @@ impl AggregateUDFImpl for Sum {
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let is_distinct = args.is_distinct;
+        if *args.expr_fields[0].data_type() == DataType::Int32 {
+            if is_distinct {
+                return Ok(Box::new(Int32DistinctSumAccumulator {
+                    inner: DistinctSumAccumulator::<Int64Type>::new(DataType::Int64),
+                }));
+            }
+            return Ok(Box::new(Int32SumAccumulator::default()));
+        }
         macro_rules! helper {
             ($t:ty, $dt:expr) => {
                 if is_distinct {
@@ -286,7 +298,7 @@ impl AggregateUDFImpl for Sum {
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
-        !args.is_distinct
+        !args.is_distinct && *args.expr_fields[0].data_type() != DataType::Int32
     }
 
     fn create_groups_accumulator(
@@ -308,6 +320,18 @@ impl AggregateUDFImpl for Sum {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
+        if *args.expr_fields[0].data_type() == DataType::Int32 {
+            if args.is_distinct {
+                return Ok(Box::new(Int32SlidingSumWrapper {
+                    inner: Box::new(SlidingDistinctSumAccumulator::try_new(
+                        &DataType::Int64,
+                    )?),
+                }));
+            }
+            return Ok(Box::new(Int32SlidingSumWrapper {
+                inner: Box::new(SlidingSumAccumulator::<Int64Type>::new(DataType::Int64)),
+            }));
+        }
         if args.is_distinct {
             // distinct path: [`SlidingDistinctSumAccumulator`] only implements
             // Int64, so gate the supported type here rather than dispatching
@@ -501,6 +525,132 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
 
     fn size(&self) -> usize {
         size_of_val(self)
+    }
+}
+
+/// Accumulates `Int32` inputs directly into `Int64` without allocating an
+/// intermediate `Int64Array` cast buffer.
+#[derive(Debug, Default)]
+struct Int32SumAccumulator {
+    sum: Option<i64>,
+}
+
+impl Accumulator for Int32SumAccumulator {
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.evaluate()?])
+    }
+
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let arr = values[0].as_primitive::<arrow::datatypes::Int32Type>();
+        if arr.is_empty() {
+            return Ok(());
+        }
+        if arr.null_count() == 0 {
+            let mut batch_sum = 0_i64;
+            for &v in arr.values() {
+                batch_sum = batch_sum.wrapping_add(i64::from(v));
+            }
+            let acc = self.sum.get_or_insert(0);
+            *acc = acc.wrapping_add(batch_sum);
+        } else {
+            let mut batch_sum = 0_i64;
+            let mut any = false;
+            for v in arr.iter().flatten() {
+                batch_sum = batch_sum.wrapping_add(i64::from(v));
+                any = true;
+            }
+            if any {
+                let acc = self.sum.get_or_insert(0);
+                *acc = acc.wrapping_add(batch_sum);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let arr = states[0].as_primitive::<Int64Type>();
+        if let Some(x) = arrow::compute::sum(arr) {
+            let acc = self.sum.get_or_insert(0);
+            *acc = acc.wrapping_add(x);
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(ScalarValue::Int64(self.sum))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+    }
+}
+
+/// Distinct `SUM(Int32)` wrapper that widens batches to `Int64` before
+/// delegating to `DistinctSumAccumulator<Int64Type>`.
+#[derive(Debug)]
+struct Int32DistinctSumAccumulator {
+    inner: DistinctSumAccumulator<Int64Type>,
+}
+
+impl Accumulator for Int32DistinctSumAccumulator {
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.inner.state()
+    }
+
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let widened = arrow::compute::cast(&values[0], &DataType::Int64)?;
+        self.inner.update_batch(&[widened])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.inner.merge_batch(states)
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.inner.evaluate()
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.inner.size()
+    }
+}
+
+/// Sliding-window `SUM(Int32)` wrapper delegating to an `Int64` sliding
+/// accumulator.
+#[derive(Debug)]
+struct Int32SlidingSumWrapper {
+    inner: Box<dyn Accumulator>,
+}
+
+impl Accumulator for Int32SlidingSumWrapper {
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.inner.state()
+    }
+
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let widened = arrow::compute::cast(&values[0], &DataType::Int64)?;
+        self.inner.update_batch(&[widened])
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let widened = arrow::compute::cast(&values[0], &DataType::Int64)?;
+        self.inner.retract_batch(&[widened])
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        self.inner.supports_retract_batch()
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.inner.merge_batch(states)
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.inner.evaluate()
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.inner.size()
     }
 }
 

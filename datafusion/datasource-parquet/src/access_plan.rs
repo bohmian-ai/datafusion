@@ -90,6 +90,10 @@ pub struct ParquetAccessPlan {
     /// whether row-level filter evaluation can be skipped, not which rows should
     /// be read.
     fully_matched: Vec<bool>,
+    /// When `Some(n)`, the caller has already run row-group statistics pruning
+    /// against this file and excluded `n` row groups, so `ParquetOpener` may
+    /// skip redundant statistics pruning and credit `n` directly to metrics.
+    stats_pruned: Option<usize>,
 }
 
 /// A file-level row selection for a parquet scan.
@@ -250,6 +254,7 @@ impl ParquetAccessPlan {
         Self {
             row_groups: vec![RowGroupAccess::Scan; row_group_count],
             fully_matched: vec![false; row_group_count],
+            stats_pruned: None,
         }
     }
 
@@ -258,6 +263,7 @@ impl ParquetAccessPlan {
         Self {
             row_groups: vec![RowGroupAccess::Skip; row_group_count],
             fully_matched: vec![false; row_group_count],
+            stats_pruned: None,
         }
     }
 
@@ -267,7 +273,22 @@ impl ParquetAccessPlan {
         Self {
             row_groups,
             fully_matched: vec![false; row_group_count],
+            stats_pruned: None,
         }
+    }
+
+    /// Marks this plan as already pruned by row-group statistics, crediting
+    /// `pruned` excluded row groups so `ParquetOpener` skips redundant
+    /// statistics pruning.
+    pub fn with_stats_pruned(mut self, pruned: usize) -> Self {
+        self.stats_pruned = Some(pruned);
+        self
+    }
+
+    /// Returns the number of row groups already excluded by statistics pruning
+    /// before `ParquetOpener` ran, if any.
+    pub fn stats_pruned(&self) -> Option<usize> {
+        self.stats_pruned
     }
 
     /// Create a new `ParquetAccessPlan` from a file-level [`RowSelection`].

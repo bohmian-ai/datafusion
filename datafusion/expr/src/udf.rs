@@ -379,6 +379,14 @@ impl ScalarUDF {
         self.inner.stored_value(args)
     }
 
+    /// See [`ScalarUDFImpl::invoke_is_not_null`].
+    pub fn invoke_is_not_null(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> Option<Result<ColumnarValue>> {
+        self.inner.invoke_is_not_null(args)
+    }
+
     /// See [`ScalarUDFImpl::struct_field_mapping`] for more details.
     pub fn struct_field_mapping(
         &self,
@@ -1230,6 +1238,15 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
+    /// Optional fast-path for `udf(args) IS NOT NULL`, returning a non-null
+    /// `Boolean` [`ColumnarValue`] without materializing the full output array.
+    fn invoke_is_not_null(
+        &self,
+        _args: ScalarFunctionArgs,
+    ) -> Option<Result<ColumnarValue>> {
+        None
+    }
+
     /// For struct-producing functions, return how output fields map to input
     /// arguments. This enables the optimizer to propagate orderings through
     /// struct projections.
@@ -1422,6 +1439,13 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn stored_value(&self, args: ReturnFieldArgs) -> Option<StoredValue> {
         self.inner.stored_value(args)
+    }
+
+    fn invoke_is_not_null(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> Option<Result<ColumnarValue>> {
+        self.inner.invoke_is_not_null(args)
     }
 
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {

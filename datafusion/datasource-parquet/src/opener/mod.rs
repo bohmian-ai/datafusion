@@ -1347,8 +1347,21 @@ impl FiltersPreparedParquetOpen {
             });
         }
 
-        // If there is a predicate that can be evaluated against the metadata
-        if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
+        // If the caller already ran row-group statistics pruning and attached
+        // the resulting access plan, credit its pruned/matched counts without
+        // re-evaluating statistics a second time.
+        if let Some(pre_pruned) = row_groups.access_plan().stats_pruned() {
+            prepared
+                .file_metrics
+                .row_groups_pruned_statistics
+                .add_pruned(pre_pruned);
+            prepared
+                .file_metrics
+                .row_groups_pruned_statistics
+                .add_matched(row_groups.remaining_row_group_count());
+        } else if let Some(predicate) =
+            self.pruning_predicate.as_ref().map(|p| p.as_ref())
+        {
             if prepared.enable_row_group_stats_pruning {
                 row_groups.prune_by_statistics_with_metadata(
                     &prepared.physical_file_schema,

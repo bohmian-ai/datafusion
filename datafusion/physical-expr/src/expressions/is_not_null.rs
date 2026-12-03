@@ -62,6 +62,11 @@ impl PhysicalExpr for IsNotNullExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        if let Some(func) = self.arg.downcast_ref::<crate::ScalarFunctionExpr>()
+            && let Some(result) = func.evaluate_is_not_null(batch)
+        {
+            return result;
+        }
         let arg = self.arg.evaluate(batch)?;
         match arg {
             ColumnarValue::Array(array) => {

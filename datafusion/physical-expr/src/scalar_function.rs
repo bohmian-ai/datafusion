@@ -240,6 +240,39 @@ impl ScalarFunctionExpr {
         .then_some(stored)
     }
 
+    /// Evaluates `self(batch) IS NOT NULL` via [`ScalarUDF::invoke_is_not_null`]
+    /// when supported by the underlying UDF.
+    pub fn evaluate_is_not_null(
+        &self,
+        batch: &RecordBatch,
+    ) -> Option<Result<ColumnarValue>> {
+        let args = match self
+            .args
+            .iter()
+            .map(|e| e.evaluate(batch))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(args) => args,
+            Err(err) => return Some(Err(err)),
+        };
+        let arg_fields = match self
+            .args
+            .iter()
+            .map(|e| e.return_field(batch.schema_ref()))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(fields) => fields,
+            Err(err) => return Some(Err(err)),
+        };
+        self.fun.invoke_is_not_null(ScalarFunctionArgs {
+            args,
+            arg_fields,
+            number_rows: batch.num_rows(),
+            return_field: Arc::clone(&self.return_field),
+            config_options: Arc::clone(&self.config_options),
+        })
+    }
+
     /// Ask the UDF for input requirements against this schema, validating every
     /// argument index and struct path. Invalid declarations retain full inputs.
     /// Column names are resolved again because projection analysis can receive

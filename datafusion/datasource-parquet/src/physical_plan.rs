@@ -149,6 +149,16 @@ impl PerFileParquetReadPlanner {
             .any(|expr| has_invalid_requirements(&expr, &physical_file_schema))
             .then_some(PerFileReadFallback::InvalidInputRequirements);
 
+        let pruning_filter = filter.as_ref().filter(|_| fallback.is_none()).cloned();
+        let filter = filter
+            .map(|filter| {
+                rewrite_all_null_stored_values(filter, &physical_file_schema, &metadata)
+            })
+            .transpose()?;
+        let projection = projection.try_map_exprs(|expr| {
+            rewrite_all_null_stored_values(expr, &physical_file_schema, &metadata)
+        })?;
+
         let read_plan = build_projection_read_plan(
             projection.expr_iter(),
             &physical_file_schema,
@@ -170,14 +180,14 @@ impl PerFileParquetReadPlanner {
             })
             .transpose()?
             .flatten();
-        let pruning_filter = filter.as_ref().filter(|_| fallback.is_none());
         let row_group_predicate = build_pruning_predicates(
-            pruning_filter,
+            pruning_filter.as_ref(),
             &physical_file_schema,
             &file_metrics.predicate_evaluation_errors,
             max_in_list_size,
         );
         let page_predicate = pruning_filter
+            .as_ref()
             .map(|filter| {
                 build_page_pruning_predicate(
                     filter,
@@ -196,6 +206,170 @@ impl PerFileParquetReadPlanner {
             fallback,
         })
     }
+}
+
+/// Internal UDF reading one nested struct leaf directly and casting to
+/// `target_type` when needed.
+///
+/// Installed by [`rewrite_all_null_stored_values`] when a Parquet file proves
+/// that a shredded Variant path's residual `value` column is all-null across
+/// every row group, allowing the reader to omit both `metadata` and residual
+/// `value` from its projection mask.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct StoredLeafAccess {
+    path: Vec<String>,
+    target_type: arrow::datatypes::DataType,
+    signature: datafusion_expr::Signature,
+}
+
+impl StoredLeafAccess {
+    fn new(path: Vec<String>, target_type: arrow::datatypes::DataType) -> Self {
+        Self {
+            path,
+            target_type,
+            signature: datafusion_expr::Signature::any(
+                1,
+                datafusion_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion_expr::ScalarUDFImpl for StoredLeafAccess {
+    fn name(&self) -> &str {
+        "__stored_leaf_access"
+    }
+
+    fn signature(&self) -> &datafusion_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(
+        &self,
+        _arg_types: &[arrow::datatypes::DataType],
+    ) -> Result<arrow::datatypes::DataType> {
+        Ok(self.target_type.clone())
+    }
+
+    fn required_input_fields(
+        &self,
+        _args: datafusion_expr::ReturnFieldArgs,
+    ) -> Option<Vec<datafusion_expr::InputFieldRequirement>> {
+        Some(vec![datafusion_expr::InputFieldRequirement {
+            arg_index: 0,
+            field_paths: vec![self.path.clone()],
+            accepts_any_layout: true,
+        }])
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion_expr::ColumnarValue> {
+        let mut current = args.args[0].to_array(args.number_rows)?;
+        let mut combined_nulls = current.nulls().cloned();
+        for step in &self.path {
+            let struct_arr = current
+                .as_any()
+                .downcast_ref::<arrow::array::StructArray>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(format!(
+                        "StoredLeafAccess expected StructArray at step `{step}`, got {:?}",
+                        current.data_type()
+                    ))
+                })?;
+            let child = struct_arr.column_by_name(step).ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(format!(
+                    "StoredLeafAccess missing field `{step}`"
+                ))
+            })?;
+            combined_nulls =
+                arrow::buffer::NullBuffer::union(combined_nulls.as_ref(), child.nulls());
+            current = Arc::clone(child);
+        }
+        if combined_nulls.as_ref() != current.nulls() {
+            let data = current
+                .to_data()
+                .into_builder()
+                .nulls(combined_nulls)
+                .build()?;
+            current = arrow::array::make_array(data);
+        }
+        if current.data_type() != &self.target_type {
+            current = arrow::compute::cast(&current, &self.target_type)?;
+        }
+        Ok(datafusion_expr::ColumnarValue::Array(current))
+    }
+}
+
+/// Returns whether the Parquet leaf at `[root, residual_path...]` is proven
+/// all-null in every row group of `metadata`.
+fn parquet_leaf_is_all_null(
+    metadata: &ParquetMetaData,
+    root: &str,
+    residual_path: &[String],
+) -> bool {
+    let schema_descr = metadata.file_metadata().schema_descr();
+    let target_parts: Vec<&str> = std::iter::once(root)
+        .chain(residual_path.iter().map(String::as_str))
+        .collect();
+    let Some(col_idx) = schema_descr
+        .columns()
+        .iter()
+        .position(|col| col.path().parts() == target_parts.as_slice())
+    else {
+        return false;
+    };
+    !metadata.row_groups().is_empty()
+        && metadata.row_groups().iter().all(|rg| {
+            let num_rows = u64::try_from(rg.num_rows()).ok();
+            let null_count = rg
+                .column(col_idx)
+                .statistics()
+                .and_then(|stats| stats.null_count_opt());
+            num_rows.is_some() && null_count == num_rows
+        })
+}
+
+/// Rewrites any `ScalarFunctionExpr` whose [`ScalarFunctionExpr::stored_value`]
+/// residual leaf is proven all-null across `metadata` into a direct
+/// [`StoredLeafAccess`] over `typed_path`, omitting both `metadata` and
+/// residual `value` from the Parquet projection mask.
+fn rewrite_all_null_stored_values(
+    expr: Arc<dyn PhysicalExpr>,
+    schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_physical_expr::expressions::Column;
+
+    let transformed = expr.transform_up(|node| {
+        let Some(function) = node.downcast_ref::<ScalarFunctionExpr>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(stored) = function.stored_value(schema) else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(col) = function.args()[stored.arg_index].downcast_ref::<Column>() else {
+            return Ok(Transformed::no(node));
+        };
+        if !parquet_leaf_is_all_null(metadata, col.name(), &stored.residual_path) {
+            return Ok(Transformed::no(node));
+        }
+        let return_field = function.return_field(schema)?;
+        let udf = Arc::new(datafusion_expr::ScalarUDF::new_from_impl(
+            StoredLeafAccess::new(stored.typed_path, return_field.data_type().clone()),
+        ));
+        let rewritten = Arc::new(ScalarFunctionExpr::new(
+            "__stored_leaf_access",
+            udf,
+            vec![Arc::clone(&function.args()[stored.arg_index])],
+            return_field,
+            Arc::new(function.config_options().clone()),
+        ));
+        Ok(Transformed::yes(rewritten as Arc<dyn PhysicalExpr>))
+    })?;
+    Ok(transformed.data)
 }
 
 /// Reports whether any function in `expr` declares nested input fields that

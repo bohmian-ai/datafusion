@@ -164,6 +164,46 @@ impl ScalarUDFImpl for VariantGet {
             .text_stored_value(args.arg_fields.first()?.data_type())
     }
 
+    fn invoke_is_not_null(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> Option<Result<ColumnarValue>> {
+        let rows = args.number_rows;
+        let (root, path) = args.args.split_first()?;
+        let literal = path
+            .iter()
+            .map(|step| match step {
+                ColumnarValue::Scalar(scalar) => Some(scalar),
+                ColumnarValue::Array(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let root = match decode(root, rows) {
+            Ok(root) => root,
+            Err(err) => return Some(Err(err)),
+        };
+        let Some(parsed) = VariantGetPath::from_literals(literal.into_iter().map(Some))
+        else {
+            return Some(Ok(ColumnarValue::Array(Arc::new(
+                arrow::array::BooleanArray::from(vec![false; rows]),
+            ))));
+        };
+        let Some(steps) = parsed.elements() else {
+            return Some(Ok(ColumnarValue::Array(Arc::new(
+                arrow::array::BooleanArray::from(vec![false; rows]),
+            ))));
+        };
+        let root_array = ArrayRef::from(root);
+        let result = parquet_variant_compute::variant_get_is_not_null(
+            &root_array,
+            VariantPath::from(steps),
+        )
+        .map(|arr| ColumnarValue::Array(Arc::new(arr) as ArrayRef))
+        .map_err(|err| {
+            datafusion_common::DataFusionError::ArrowError(Box::new(err), None)
+        });
+        Some(result)
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
         let (root, path) = args
