@@ -421,24 +421,24 @@ opt-level = 1
 
 # The bohmian arrow-rs 60.2.0 fork, one Arrow/Parquet/Variant family.
 [patch.crates-io]
-arrow = { path = "../arrow-rs/arrow" }
-arrow-arith = { path = "../arrow-rs/arrow-arith" }
-arrow-array = { path = "../arrow-rs/arrow-array" }
-arrow-avro = { path = "../arrow-rs/arrow-avro" }
-arrow-buffer = { path = "../arrow-rs/arrow-buffer" }
-arrow-cast = { path = "../arrow-rs/arrow-cast" }
-arrow-cmp = { path = "../arrow-rs/arrow-cmp" }
-arrow-csv = { path = "../arrow-rs/arrow-csv" }
-arrow-data = { path = "../arrow-rs/arrow-data" }
-arrow-flight = { path = "../arrow-rs/arrow-flight" }
-arrow-ipc = { path = "../arrow-rs/arrow-ipc" }
-arrow-json = { path = "../arrow-rs/arrow-json" }
-arrow-ord = { path = "../arrow-rs/arrow-ord" }
-arrow-row = { path = "../arrow-rs/arrow-row" }
-arrow-schema = { path = "../arrow-rs/arrow-schema" }
-arrow-select = { path = "../arrow-rs/arrow-select" }
-arrow-string = { path = "../arrow-rs/arrow-string" }
-parquet = { path = "../arrow-rs/parquet" }
-bohmian-parquet-variant = { path = "../arrow-rs/parquet-variant" }
-bohmian-parquet-variant-compute = { path = "../arrow-rs/parquet-variant-compute" }
-bohmian-parquet-variant-json = { path = "../arrow-rs/parquet-variant-json" }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-arith = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-avro = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-cmp = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-csv = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-flight = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-ord = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-row = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-select = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+arrow-string = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+bohmian-parquet-variant = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+bohmian-parquet-variant-compute = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
+bohmian-parquet-variant-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
