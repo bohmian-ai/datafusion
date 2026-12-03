@@ -65,6 +65,40 @@ impl GroupValues for GroupValuesBytesView {
         Ok(())
     }
 
+    fn supports_limited_intern(&self) -> bool {
+        true
+    }
+
+    fn intern_limited(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        max_groups: usize,
+    ) -> datafusion_common::Result<bool> {
+        assert_eq!(cols.len(), 1);
+        let arr = &cols[0];
+        groups.clear();
+        let mut has_skipped = false;
+        self.map.insert_if_new_limited(
+            arr,
+            max_groups,
+            |_value| {
+                let group_idx = self.num_groups;
+                self.num_groups += 1;
+                group_idx
+            },
+            |maybe_group_idx| match maybe_group_idx {
+                Some(group_idx) => groups.push(group_idx),
+                None => {
+                    groups.push(usize::MAX);
+                    has_skipped = true;
+                }
+            },
+        );
+        assert_eq!(groups.len(), arr.len());
+        Ok(has_skipped)
+    }
+
     fn size(&self) -> usize {
         self.map.size() + size_of::<Self>()
     }

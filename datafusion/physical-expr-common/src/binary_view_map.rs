@@ -130,11 +130,14 @@ const BUCKET_SHIFT: u32 = 56;
 /// after the top 8 bits select the radix bucket.
 const TWO_LEVEL_HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// Extracts the radix bucket index (`0..256`) from the top 8 bits of `hash`.
 #[inline]
 fn two_level_bucket(hash: u64) -> usize {
     (hash >> BUCKET_SHIFT) as usize
 }
 
+/// Remixes `hash` with [`TWO_LEVEL_HASH_MIX`] so hashbrown's top-7-bit H2 SIMD
+/// tag retains full entropy inside a two-level radix sub-table.
 #[inline]
 fn two_level_sub_hash(hash: u64) -> u64 {
     hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
@@ -407,10 +410,57 @@ where
         &mut self,
         values: &ArrayRef,
         make_payload_fn: MP,
-        observe_payload_fn: OP,
+        mut observe_payload_fn: OP,
     ) where
         MP: FnMut(Option<&[u8]>) -> V,
         OP: FnMut(V),
+    {
+        self.insert_if_new_with_limit(values, None, make_payload_fn, |maybe_payload| {
+            observe_payload_fn(
+                maybe_payload.expect("unbounded insert_if_new always produces a payload"),
+            );
+        });
+    }
+
+    /// Inserts values from `values` into the map while capping the total number
+    /// of distinct stored entries (including `NULL`) at `max_entries`.
+    ///
+    /// Once `self.len() >= max_entries`, rows matching an existing key invoke
+    /// `observe_payload_fn(Some(payload))` while unseen keys invoke
+    /// `observe_payload_fn(None)` without inserting into the map.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values.data_type()` does not match `self.output_type`.
+    pub fn insert_if_new_limited<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        max_entries: usize,
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(Option<V>),
+    {
+        self.insert_if_new_with_limit(
+            values,
+            Some(max_entries),
+            make_payload_fn,
+            observe_payload_fn,
+        );
+    }
+
+    /// Dispatches [`Self::insert_if_new`] and [`Self::insert_if_new_limited`] to
+    /// the typed `ByteViewType` implementation.
+    fn insert_if_new_with_limit<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        max_entries: Option<usize>,
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(Option<V>),
     {
         // Sanity check array type
         match self.output_type {
@@ -418,6 +468,7 @@ where
                 assert!(matches!(values.data_type(), DataType::BinaryView));
                 self.insert_if_new_inner::<MP, OP, BinaryViewType>(
                     values,
+                    max_entries,
                     make_payload_fn,
                     observe_payload_fn,
                 )
@@ -426,6 +477,7 @@ where
                 assert!(matches!(values.data_type(), DataType::Utf8View));
                 self.insert_if_new_inner::<MP, OP, StringViewType>(
                     values,
+                    max_entries,
                     make_payload_fn,
                     observe_payload_fn,
                 )
@@ -445,11 +497,12 @@ where
     fn insert_if_new_inner<MP, OP, B>(
         &mut self,
         values: &ArrayRef,
+        max_entries: Option<usize>,
         mut make_payload_fn: MP,
         mut observe_payload_fn: OP,
     ) where
         MP: FnMut(Option<&[u8]>) -> V,
-        OP: FnMut(V),
+        OP: FnMut(Option<V>),
         B: ByteViewType,
     {
         // step 1: compute hashes
@@ -476,16 +529,18 @@ where
 
             // handle null value via validity bitmap check
             if values.is_null(i) {
-                let payload = if let Some(&(payload, _offset)) = self.null.as_ref() {
-                    payload
+                let maybe_payload = if let Some(&(payload, _offset)) = self.null.as_ref() {
+                    Some(payload)
+                } else if max_entries.is_some_and(|limit| self.views.len() >= limit) {
+                    None
                 } else {
                     let payload = make_payload_fn(None);
                     let null_index = self.views.len();
                     self.views.push(0);
                     self.null = Some((payload, null_index));
-                    payload
+                    Some(payload)
                 };
-                observe_payload_fn(payload);
+                observe_payload_fn(maybe_payload);
                 continue;
             }
 
@@ -534,8 +589,10 @@ where
                     .map(|entry| entry.payload)
             };
 
-            let payload = if let Some(payload) = maybe_payload {
-                payload
+            let maybe_payload = if let Some(payload) = maybe_payload {
+                Some(payload)
+            } else if max_entries.is_some_and(|limit| self.views.len() >= limit) {
+                None
             } else {
                 // no existing value, make a new one
                 let (new_view, payload) = if len <= 12 {
@@ -567,9 +624,9 @@ where
                 };
 
                 self.map.insert_unique(hash, new_header);
-                payload
+                Some(payload)
             };
-            observe_payload_fn(payload);
+            observe_payload_fn(maybe_payload);
         }
     }
 

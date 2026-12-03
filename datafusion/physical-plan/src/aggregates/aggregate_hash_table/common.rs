@@ -15,7 +15,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
-use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
+use datafusion_expr::{AggregateMetrics, EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use log::debug;
@@ -126,6 +126,24 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
     /// ignored while existing groups continue to accumulate all matching rows.
     pub(super) frozen_groups_limit: Option<usize>,
 
+    /// Whether [`Self::aggregate_batch_limited_groups`] has discarded at least
+    /// one unseen key under [`Self::frozen_groups_limit`].
+    ///
+    /// Once `true`, spilling MUST NOT clear `group_values` (otherwise later
+    /// batches would re-admit previously discarded keys with incomplete
+    /// aggregates). Instead, [`Self::take_state_batch`] preserves `group_values`
+    /// and spills only the accumulator states for the frozen groups.
+    pub(super) has_discarded_limited_groups: bool,
+
+    /// Whether the accumulators currently hold state that has not yet been
+    /// emitted by [`Self::take_state_batch`].
+    ///
+    /// When [`Self::has_discarded_limited_groups`] is `true`, spilling resets
+    /// accumulators while keeping `group_values` populated; this flag prevents
+    /// emitting mismatched zero-row accumulator arrays if no subsequent rows
+    /// match the frozen groups before the next spill or end-of-input flush.
+    pub(super) has_accumulated_state: bool,
+
     /// Lifecycle-specific state: building stage / outputting stage.
     pub(super) state: AggregateHashTableState,
 
@@ -174,6 +192,14 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
 
         let group_schema = agg.group_by().group_schema(&input_schema)?;
         let group_values = new_group_values(group_schema, &GroupClustering::None)?;
+        let frozen_groups_limit = agg.frozen_groups_limit().filter(|_| {
+            let supported = group_values.supports_limited_intern();
+            debug_assert!(
+                supported,
+                "AggregateKind::LimitedGroups installed for GroupValues without intern_limited support"
+            );
+            supported
+        });
 
         Ok(Self {
             group_by_metrics: metrics.group_by,
@@ -184,7 +210,9 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             output_schema,
             state_schema,
             batch_size,
-            frozen_groups_limit: agg.frozen_groups_limit(),
+            frozen_groups_limit,
+            has_discarded_limited_groups: false,
+            has_accumulated_state: false,
             state: AggregateHashTableState::Building(AggregateHashTableBuffer {
                 group_by: Arc::clone(agg.group_by()),
                 group_values,
@@ -275,6 +303,9 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 }
                 Ok::<(), datafusion_common::DataFusionError>(())
             })?;
+            if total_num_groups > 0 {
+                self.has_accumulated_state = true;
+            }
         }
 
         Ok(())
@@ -283,6 +314,16 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     /// Aggregates one batch under [`Self::frozen_groups_limit`]: evaluates group
     /// keys first, probes/inserts up to `max_groups`, and only evaluates and
     /// updates accumulators for rows belonging to the retained groups.
+    ///
+    /// Once any row is skipped (`usize::MAX` group id), sets
+    /// [`Self::has_discarded_limited_groups`] so subsequent spills preserve the
+    /// frozen group keys instead of clearing `group_values`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if group-key evaluation, limited interning, row
+    /// compaction, aggregate argument evaluation, or accumulator update/merge
+    /// fails.
     fn aggregate_batch_limited_groups(
         &mut self,
         batch: &RecordBatch,
@@ -335,8 +376,15 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 }
                 Ok::<(), datafusion_common::DataFusionError>(())
             })?;
+            if total_num_groups > 0 {
+                self.has_accumulated_state = true;
+            }
             return Ok(());
         }
+
+        // At least one unseen key has been discarded; the frozen group set must
+        // remain intact for the remainder of execution, including across spills.
+        self.has_discarded_limited_groups = true;
 
         // Compact only the rows that matched one of the frozen groups.
         let mut matched_rows: Vec<u32> = Vec::new();
@@ -386,6 +434,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             }
             Ok::<(), datafusion_common::DataFusionError>(())
         })?;
+        self.has_accumulated_state = true;
 
         Ok(())
     }
@@ -477,25 +526,56 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         self.state.building().group_values.len()
     }
 
+    /// Returns `true` when spilling preserves the frozen group keys rather than
+    /// clearing `group_values`.
+    pub(in crate::aggregates) fn preserves_frozen_groups_on_spill(&self) -> bool {
+        self.has_discarded_limited_groups
+    }
+
     /// Takes every intermediate aggregate state and resets the table so it can
     /// continue accumulating raw input.
     ///
     /// Unlike normal single aggregation output, this materializes intermediate
     /// states rather than final values. The states can therefore be merged after
     /// spilling without finalizing the same group more than once.
+    ///
+    /// # Frozen-group spill invariant
+    ///
+    /// - If [`Self::has_discarded_limited_groups`] is `true`, `group_values` is
+    ///   **preserved** via [`GroupValues::values_preserving`] and only the
+    ///   accumulator states are emitted and reset. Previously discarded keys
+    ///   therefore remain excluded on all subsequent batches.
+    /// - If [`Self::has_discarded_limited_groups`] is `false` while
+    ///   [`Self::frozen_groups_limit`] is set, no rows have been discarded yet,
+    ///   so [`Self::frozen_groups_limit`] is cleared to `None` and the table
+    ///   spills and continues in unrestricted mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key emission, accumulator state extraction, or
+    /// `RecordBatch` construction fails.
     pub(in crate::aggregates) fn take_state_batch(
         &mut self,
     ) -> Result<Option<RecordBatch>> {
         let state_schema = Arc::clone(&self.state_schema);
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
+        let preserve_frozen_groups = self.has_discarded_limited_groups;
+        let has_accumulated_state = self.has_accumulated_state;
         let state = self.state.building_mut();
-        if state.group_values.is_empty() {
+        if state.group_values.is_empty() || !has_accumulated_state {
             return Ok(None);
         }
 
+        let num_groups = state.group_values.len();
         let output = group_by_metrics.time_emitting(|| {
-            let mut output = state.group_values.emit(EmitTo::All)?;
+            let mut output = if preserve_frozen_groups {
+                state
+                    .group_values
+                    .values_preserving(GroupSelection::all(num_groups))?
+            } else {
+                state.group_values.emit(EmitTo::All)?
+            };
             for (idx, acc) in state.accumulators.iter_mut().enumerate() {
                 output.extend(accumulator_metrics.time(
                     idx,
@@ -509,15 +589,23 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let batch = RecordBatch::try_new(state_schema, output)?;
         debug_assert!(batch.num_rows() > 0);
 
-        // `emit(EmitTo::All)` resets accumulator state. Explicitly shrink the
-        // key/index buffers and accumulator scratch too so the memory
-        // reservation can be released before the batch is sorted for spilling.
-        state.group_values.clear_shrink(0);
+        // Reset accumulator state and scratch buffers so memory can be released
+        // before sorting for spill. When frozen groups have already discarded
+        // unseen keys, keep `group_values` intact; otherwise clear it and
+        // disable `frozen_groups_limit` so subsequent batches run unrestricted.
+        if !preserve_frozen_groups {
+            state.group_values.clear_shrink(0);
+        }
         state.batch_group_indices.clear();
         state.batch_group_indices.shrink_to_fit();
         for acc in &mut state.accumulators {
             acc.shrink_to_fit();
         }
+
+        if !preserve_frozen_groups {
+            self.frozen_groups_limit = None;
+        }
+        self.has_accumulated_state = false;
 
         Ok(Some(batch))
     }
@@ -622,6 +710,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 }
                 Ok::<(), datafusion_common::DataFusionError>(())
             })?;
+            self.has_accumulated_state = true;
         }
 
         Ok(())

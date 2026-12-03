@@ -161,6 +161,73 @@ where
         Ok(())
     }
 
+    fn supports_limited_intern(&self) -> bool {
+        true
+    }
+
+    fn intern_limited(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        max_groups: usize,
+    ) -> Result<bool> {
+        assert_eq!(cols.len(), 1);
+        groups.clear();
+        let mut has_skipped = false;
+
+        for v in cols[0].as_primitive::<T>() {
+            let group_id = match v {
+                None => {
+                    if let Some(g) = self.null_group {
+                        g
+                    } else if self.values.len() >= max_groups {
+                        has_skipped = true;
+                        usize::MAX
+                    } else {
+                        let g = self.values.len();
+                        self.values.push(Default::default());
+                        self.null_group = Some(g);
+                        g
+                    }
+                }
+                Some(key) => {
+                    let key = key.normalize_key();
+                    let state = &self.random_state;
+                    let hash = key.hash(state);
+                    if self.values.len() >= max_groups {
+                        match self.map.find(hash, |&(g, h)| unsafe {
+                            hash == h && self.values.get_unchecked(g).is_eq(key)
+                        }) {
+                            Some(&(g, _)) => g,
+                            None => {
+                                has_skipped = true;
+                                usize::MAX
+                            }
+                        }
+                    } else {
+                        match self.map.entry(
+                            hash,
+                            |&(g, h)| unsafe {
+                                hash == h && self.values.get_unchecked(g).is_eq(key)
+                            },
+                            |&(_, h)| h,
+                        ) {
+                            hashbrown::hash_table::Entry::Occupied(o) => o.get().0,
+                            hashbrown::hash_table::Entry::Vacant(v) => {
+                                let g = self.values.len();
+                                v.insert((g, hash));
+                                self.values.push(key);
+                                g
+                            }
+                        }
+                    }
+                }
+            };
+            groups.push(group_id);
+        }
+        Ok(has_skipped)
+    }
+
     fn size(&self) -> usize {
         size_of::<Self>() + self.map.allocation_size() + self.values.allocated_size()
     }

@@ -38,7 +38,7 @@ use datafusion_common::float_semantics::{has_float_leaf, normalize_floats};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::{Result, not_impl_err};
-use datafusion_execution::memory_pool::proxy::{HashTableAllocExt, VecAllocExt};
+use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use datafusion_physical_expr::binary_map::OutputType;
 
@@ -61,11 +61,14 @@ const BUCKET_SHIFT: u32 = 56;
 /// hashbrown's top-7-bit H2 SIMD tag retains full entropy.
 const TWO_LEVEL_HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// Extracts the radix bucket index (`0..256`) from the top 8 bits of `hash`.
 #[inline]
 fn two_level_bucket(hash: u64) -> usize {
     (hash >> BUCKET_SHIFT) as usize
 }
 
+/// Remixes `hash` with [`TWO_LEVEL_HASH_MIX`] so hashbrown's top-7-bit H2 SIMD
+/// tag retains full entropy inside a two-level radix sub-table.
 #[inline]
 fn two_level_sub_hash(hash: u64) -> u64 {
     hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
@@ -87,10 +90,12 @@ impl Default for ColumnHashTable {
 }
 
 impl ColumnHashTable {
+    /// Creates an empty single-level table pre-allocated for `cap` entries.
     fn with_capacity(cap: usize) -> Self {
         Self::Single(HashTable::with_capacity(cap))
     }
 
+    /// Returns the total number of stored entries across all sub-tables.
     #[cfg(test)]
     fn len(&self) -> usize {
         match self {
@@ -99,16 +104,32 @@ impl ColumnHashTable {
         }
     }
 
+    /// Returns `true` when no entries are stored.
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Returns `true` once promoted to the 256-bucket two-level representation.
     #[cfg(test)]
     fn is_two_level(&self) -> bool {
         matches!(self, Self::TwoLevel { .. })
     }
 
+    /// Computes the exact heap allocation size across the single table or the
+    /// boxed bucket array plus all 256 sub-tables.
+    #[cfg(test)]
+    fn exact_allocation_size(&self) -> usize {
+        match self {
+            Self::Single(table) => table.allocation_size(),
+            Self::TwoLevel { buckets, .. } => {
+                size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>()
+                    + buckets.iter().map(|b| b.allocation_size()).sum::<usize>()
+            }
+        }
+    }
+
+    /// Finds an immutable reference to an entry matching `hash` and `eq`.
     #[inline]
     fn find(
         &self,
@@ -123,6 +144,7 @@ impl ColumnHashTable {
         }
     }
 
+    /// Finds a mutable reference to an entry matching `hash` and `eq`.
     #[inline]
     fn find_mut(
         &mut self,
@@ -137,6 +159,9 @@ impl ColumnHashTable {
         }
     }
 
+    /// Inserts a unique `(hash, view)` entry, updating `map_size` by the exact
+    /// hash-table allocation delta and promoting to two-level mode at
+    /// [`TWO_LEVEL_THRESHOLD`].
     #[inline]
     fn insert_accounted(
         &mut self,
@@ -146,26 +171,34 @@ impl ColumnHashTable {
         let hash = entry.0;
         match self {
             Self::Single(table) => {
-                table.insert_accounted(entry, |(h, _)| *h, map_size);
+                let old_alloc = table.allocation_size();
+                table.insert_unique(hash, entry, |(h, _)| *h);
+                let new_alloc = table.allocation_size();
+                if new_alloc > old_alloc {
+                    *map_size += new_alloc - old_alloc;
+                }
                 if table.len() >= TWO_LEVEL_THRESHOLD {
                     self.promote_to_two_level(map_size);
                 }
             }
             Self::TwoLevel { buckets, len } => {
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                let old_cap = bucket.capacity();
+                let old_alloc = bucket.allocation_size();
                 bucket.insert_unique(two_level_sub_hash(hash), entry, |(h, _)| {
                     two_level_sub_hash(*h)
                 });
-                let new_cap = bucket.capacity();
-                if new_cap > old_cap {
-                    *map_size += (new_cap - old_cap) * size_of::<(u64, GroupIndexView)>();
+                let new_alloc = bucket.allocation_size();
+                if new_alloc > old_alloc {
+                    *map_size += new_alloc - old_alloc;
                 }
                 *len += 1;
             }
         }
     }
 
+    /// Migrates all entries from the single flat table into 256 radix buckets
+    /// and recomputes `map_size` to include the boxed bucket array and every
+    /// bucket's exact `allocation_size()`.
     #[cold]
     fn promote_to_two_level(&mut self, map_size: &mut usize) {
         let old = mem::replace(self, Self::Single(HashTable::new()));
@@ -195,13 +228,12 @@ impl ColumnHashTable {
         }
 
         *map_size = size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>()
-            + buckets
-                .iter()
-                .map(|b| b.capacity() * size_of::<(u64, GroupIndexView)>())
-                .sum::<usize>();
+            + buckets.iter().map(|b| b.allocation_size()).sum::<usize>();
         *self = Self::TwoLevel { buckets, len };
     }
 
+    /// Retains only entries satisfying `f`, updating the tracked entry count in
+    /// two-level mode.
     fn retain(&mut self, mut f: impl FnMut(&mut (u64, GroupIndexView)) -> bool) {
         match self {
             Self::Single(table) => table.retain(f),
@@ -216,29 +248,33 @@ impl ColumnHashTable {
         }
     }
 
+    /// Shrinks the backing table(s) to fit their current entries and refreshes
+    /// `map_size` to the exact post-shrink allocation size.
     fn shrink_to_fit(&mut self, map_size: &mut usize) {
         match self {
             Self::Single(table) => {
                 table.shrink_to_fit(|(hash, _)| *hash);
-                *map_size = table.capacity() * size_of::<(u64, GroupIndexView)>();
+                *map_size = table.allocation_size();
             }
             Self::TwoLevel { buckets, .. } => {
                 let mut total = size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>();
                 for bucket in buckets.iter_mut() {
                     bucket.shrink_to_fit(|(hash, _)| two_level_sub_hash(*hash));
-                    total += bucket.capacity() * size_of::<(u64, GroupIndexView)>();
+                    total += bucket.allocation_size();
                 }
                 *map_size = total;
             }
         }
     }
 
+    /// Resets the table back to an empty single-level table reserved for
+    /// `num_rows` entries and updates `map_size` to its exact allocation size.
     fn clear_shrink(&mut self, num_rows: usize, map_size: &mut usize) {
         let mut fresh = HashTable::new();
         if num_rows > 0 {
             fresh.reserve(num_rows, |_| 0);
         }
-        *map_size = fresh.capacity() * size_of::<(u64, GroupIndexView)>();
+        *map_size = fresh.allocation_size();
         *self = Self::Single(fresh);
     }
 }
@@ -1263,6 +1299,10 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         } else {
             self.scalarized_intern(cols, groups)
         }
+    }
+
+    fn supports_limited_intern(&self) -> bool {
+        true
     }
 
     fn intern_limited(
@@ -3112,5 +3152,55 @@ mod tests {
         assert!(!gv.map.is_two_level());
         assert!(gv.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn test_column_hash_table_exact_allocation_accounting() {
+        let mut table = super::ColumnHashTable::with_capacity(0);
+        let mut map_size = 0usize;
+        assert_eq!(map_size, table.exact_allocation_size());
+
+        // Single-level growth up to just before promotion.
+        for i in 0..(super::TWO_LEVEL_THRESHOLD - 1) as u64 {
+            let hash = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            table.insert_accounted((hash, GroupIndexView::new_inlined(i)), &mut map_size);
+        }
+        assert!(!table.is_two_level());
+        assert_eq!(map_size, table.exact_allocation_size());
+
+        // Trigger promotion at TWO_LEVEL_THRESHOLD.
+        let trigger_i = (super::TWO_LEVEL_THRESHOLD - 1) as u64;
+        table.insert_accounted(
+            (
+                trigger_i.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                GroupIndexView::new_inlined(trigger_i),
+            ),
+            &mut map_size,
+        );
+        assert!(table.is_two_level());
+        assert_eq!(map_size, table.exact_allocation_size());
+
+        // Skewed growth: insert 2,000 entries all targeting bucket 0 (top 8 bits = 0).
+        for j in 0..2_000u64 {
+            let hash = (j.wrapping_mul(0x517C_C1B7_2722_0A95)) & 0x00FF_FFFF_FFFF_FFFF;
+            let idx = (super::TWO_LEVEL_THRESHOLD as u64) + j;
+            table.insert_accounted((hash, GroupIndexView::new_inlined(idx)), &mut map_size);
+        }
+        assert_eq!(map_size, table.exact_allocation_size());
+
+        // Retain a small subset and shrink_to_fit.
+        table.retain(|(_, view)| view.0 < 128);
+        table.shrink_to_fit(&mut map_size);
+        assert!(table.is_two_level());
+        assert_eq!(map_size, table.exact_allocation_size());
+
+        // Clear with non-zero reservation, then clear to zero.
+        table.clear_shrink(128, &mut map_size);
+        assert!(!table.is_two_level());
+        assert_eq!(map_size, table.exact_allocation_size());
+
+        table.clear_shrink(0, &mut map_size);
+        assert_eq!(map_size, 0);
+        assert_eq!(map_size, table.exact_allocation_size());
     }
 }

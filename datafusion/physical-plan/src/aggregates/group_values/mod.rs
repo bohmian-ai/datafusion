@@ -5,7 +5,7 @@
 //! [`GroupValues`] trait for storing and interning group keys
 
 use arrow::array::{ArrayRef, downcast_primitive};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::{Result, not_impl_err};
 
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -91,16 +91,27 @@ pub trait GroupValues: Send {
     /// its group id while unseen keys are assigned `usize::MAX` without
     /// inserting new groups. Returns `true` if any row was assigned `usize::MAX`.
     ///
-    /// Implementations that do not override this method fall back to
-    /// [`Self::intern`] and return `false`.
+    /// Callers must check [`Self::supports_limited_intern`] before calling this
+    /// method; unsupported implementations return a `NotImplemented` error
+    /// rather than silently admitting unbounded groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotImplemented` when [`Self::supports_limited_intern`] is
+    /// `false`, or propagates any Arrow/key-encoding error.
     fn intern_limited(
         &mut self,
-        cols: &[ArrayRef],
-        groups: &mut Vec<usize>,
+        _cols: &[ArrayRef],
+        _groups: &mut Vec<usize>,
         _max_groups: usize,
     ) -> Result<bool> {
-        self.intern(cols, groups)?;
-        Ok(false)
+        not_impl_err!("Limited group interning is not implemented")
+    }
+
+    /// Returns `true` if [`Self::intern_limited`] is implemented and strictly
+    /// enforces the `max_groups` bound.
+    fn supports_limited_intern(&self) -> bool {
+        false
     }
 
     /// Returns the number of bytes of memory used by this [`GroupValues`].
@@ -170,6 +181,27 @@ pub trait GroupValues: Send {
 /// `GroupColumn`:  crate::aggregates::group_values::multi_group_by::GroupColumn
 /// `GroupValuesColumn`: crate::aggregates::group_values::multi_group_by::GroupValuesColumn
 /// `GroupValuesRows`: crate::aggregates::group_values::GroupValuesRows
+/// Returns `true` if [`new_group_values`] with [`GroupClustering::None`] selects
+/// a [`GroupValues`] implementation that supports [`GroupValues::intern_limited`].
+pub(crate) fn schema_supports_limited_intern(schema: &Schema) -> bool {
+    if schema.fields.len() == 1 {
+        let d = schema.fields[0].data_type();
+        macro_rules! downcast_supported {
+            ($t:ty) => {
+                return true
+            };
+        }
+        downcast_primitive! {
+            d => (downcast_supported),
+            DataType::Utf8View | DataType::BinaryView => return true,
+            _ => return false,
+        }
+    }
+
+    GroupValuesTwoPrimitive::supports_schema(schema)
+        || multi_group_by::supported_schema(schema)
+}
+
 pub fn new_group_values(
     schema: SchemaRef,
     group_clustering: &GroupClustering,
@@ -390,5 +422,108 @@ mod tests {
             group_values.intern(&[input], &mut groups).unwrap();
             assert_eq!(groups, vec![3]);
         }
+    }
+
+    #[test]
+    fn limited_intern_enforces_bound_across_single_and_multi_column_schemas() {
+        // 1. Single-column integer (GroupValuesPrimitive)
+        let int_schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Int32,
+            true,
+        )]));
+        assert!(super::schema_supports_limited_intern(&int_schema));
+        let mut gv = new_group_values(int_schema, &GroupClustering::None).unwrap();
+        assert!(gv.supports_limited_intern());
+
+        let mut groups = Vec::new();
+        let batch1: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(10),
+            None,
+            Some(20),
+            Some(30),
+            Some(10),
+        ]));
+        let skipped = gv.intern_limited(&[batch1], &mut groups, 2).unwrap();
+        assert!(skipped);
+        assert_eq!(gv.len(), 2);
+        assert_eq!(groups, vec![0, 1, usize::MAX, usize::MAX, 0]);
+
+        // Late duplicates of retained keys match; unseen keys remain skipped.
+        let batch2: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(20),
+            None,
+            Some(10),
+            Some(99),
+        ]));
+        let skipped = gv.intern_limited(&[batch2], &mut groups, 2).unwrap();
+        assert!(skipped);
+        assert_eq!(gv.len(), 2);
+        assert_eq!(groups, vec![usize::MAX, 1, 0, usize::MAX]);
+
+        // 2. Single-column Utf8View (GroupValuesBytesView), covering inline,
+        //    out-of-line (>12B), and NULL keys.
+        let view_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            true,
+        )]));
+        assert!(super::schema_supports_limited_intern(&view_schema));
+        let mut gv = new_group_values(view_schema, &GroupClustering::None).unwrap();
+        assert!(gv.supports_limited_intern());
+
+        let batch1: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            Some("a long non-inline string key"),
+            None,
+            Some("another long non-inline string"),
+            Some("short"),
+        ]));
+        let skipped = gv.intern_limited(&[batch1], &mut groups, 2).unwrap();
+        assert!(skipped);
+        assert_eq!(gv.len(), 2);
+        assert_eq!(groups, vec![0, 1, usize::MAX, usize::MAX, 0]);
+
+        let batch2: ArrayRef = Arc::new(StringViewArray::from(vec![
+            None,
+            Some("a long non-inline string key"),
+            Some("unseen"),
+            Some("short"),
+        ]));
+        let skipped = gv.intern_limited(&[batch2], &mut groups, 2).unwrap();
+        assert!(skipped);
+        assert_eq!(gv.len(), 2);
+        assert_eq!(groups, vec![usize::MAX, 1, usize::MAX, 0]);
+
+        // 3. Multi-column (Int32, Utf8View) -> GroupValuesColumn
+        let multi_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("s", DataType::Utf8View, true),
+        ]));
+        assert!(super::schema_supports_limited_intern(&multi_schema));
+        let mut gv = new_group_values(multi_schema, &GroupClustering::None).unwrap();
+        assert!(gv.supports_limited_intern());
+
+        let k_arr: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 1, 4, 2]));
+        let s_arr: ArrayRef = Arc::new(StringViewArray::from(vec![
+            "a", "b", "c", "a", "d", "b",
+        ]));
+        let skipped = gv.intern_limited(&[k_arr, s_arr], &mut groups, 2).unwrap();
+        assert!(skipped);
+        assert_eq!(gv.len(), 2);
+        assert_eq!(groups, vec![0, 1, usize::MAX, 0, usize::MAX, 1]);
+
+        // 4. Unsupported single-column Utf8 must NOT claim support or silently
+        //    admit unbounded groups.
+        let utf8_schema = Arc::new(Schema::new(vec![Field::new(
+            "u",
+            DataType::Utf8,
+            true,
+        )]));
+        assert!(!super::schema_supports_limited_intern(&utf8_schema));
+        let mut gv = new_group_values(utf8_schema, &GroupClustering::None).unwrap();
+        assert!(!gv.supports_limited_intern());
+        let u_arr: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        assert!(gv.intern_limited(&[u_arr], &mut groups, 1).is_err());
     }
 }

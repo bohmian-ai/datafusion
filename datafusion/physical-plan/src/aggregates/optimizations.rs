@@ -133,6 +133,13 @@ impl AggregateExec {
         {
             return Some(Transformed::no(self));
         }
+        let Ok(group_schema) = self.group_by().group_schema(&self.input().schema())
+        else {
+            return None;
+        };
+        if !super::group_values::schema_supports_limited_intern(group_schema.as_ref()) {
+            return None;
+        }
         self.kind = AggregateKind::LimitedGroups {
             group_by: Arc::clone(self.group_by()),
             aggr_expr: self.clone_aggr_exprs(),

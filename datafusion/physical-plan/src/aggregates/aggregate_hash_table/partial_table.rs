@@ -83,6 +83,8 @@ impl AggregateHashTable<PartialMarker> {
             state_schema: Arc::clone(&self.state_schema),
             batch_size: self.batch_size,
             frozen_groups_limit: None,
+            has_discarded_limited_groups: false,
+            has_accumulated_state: false,
             state: AggregateHashTableState::Building(AggregateHashTableBuffer {
                 group_by: Arc::clone(&state.group_by),
                 group_values,

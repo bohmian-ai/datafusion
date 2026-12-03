@@ -706,3 +706,396 @@ async fn test_limited_groups_with_count_preserves_exact_aggregates() -> Result<(
 
     Ok(())
 }
+
+/// Regression test for REV-001: spilling under `LimitedGroups` in `Single` mode
+/// must never clear the frozen group selection and admit previously discarded
+/// keys with incomplete aggregates.
+#[tokio::test]
+async fn test_limited_groups_spill_exactness_single_mode() -> Result<()> {
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_physical_plan::metrics::MetricValue;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    // 10 separate batches of 6 rows: 5 retained keys `(1,1)..(5,5)` each with a
+    // 2 KiB payload, plus `(0,0)` with "a". With `LIMIT 5`, `(1,1)..(5,5)` are
+    // frozen (~20 KiB each, ~100+ KiB combined > 85 KiB pool) while `(0,0)` is
+    // discarded, forcing a spill mid-stream while replay of one group at a time
+    // (~20 KiB per group) fits easily inside the 85 KiB pool.
+    // In the second half of batches, `(0,0)` precedes the retained keys so any
+    // bug that cleared `group_values` on spill would admit `(0,0)` with an
+    // incomplete count and emit it first from sorted spill replay.
+    let payload = "x".repeat(2048);
+    let num_batches = 10usize;
+    let mut input_batches = Vec::with_capacity(num_batches);
+    for i in 0..num_batches {
+        let (k1, k2, p) = if i < num_batches / 2 {
+            (
+                vec![1, 2, 3, 4, 5, 0],
+                vec![1, 2, 3, 4, 5, 0],
+                vec![
+                    payload.as_str(),
+                    payload.as_str(),
+                    payload.as_str(),
+                    payload.as_str(),
+                    payload.as_str(),
+                    "a",
+                ],
+            )
+        } else {
+            (
+                vec![0, 1, 2, 3, 4, 5],
+                vec![0, 1, 2, 3, 4, 5],
+                vec![
+                    "a",
+                    payload.as_str(),
+                    payload.as_str(),
+                    payload.as_str(),
+                    payload.as_str(),
+                    payload.as_str(),
+                ],
+            )
+        };
+        input_batches.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(k1)),
+                Arc::new(Int64Array::from(k2)),
+                Arc::new(StringArray::from(p)),
+            ],
+        )?);
+    }
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(85 * 1024)))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
+    let cfg = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(1)
+        .set_bool("datafusion.execution.enable_migration_aggregate", true);
+    let ctx = SessionContext::new_with_config_rt(cfg, runtime);
+    ctx.register_table(
+        "t",
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            Arc::clone(&schema),
+            vec![input_batches],
+        )?),
+    )?;
+
+    let sql = "SELECT k1, k2, COUNT(*) AS cnt, STRING_AGG(payload, ',') AS joined \
+               FROM t GROUP BY k1, k2 LIMIT 5";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+
+    fn total_spills(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let mut spills = 0;
+        if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+            && let Some(metrics) = agg.metrics()
+        {
+            for m in metrics.iter() {
+                if let MetricValue::SpillCount(c) = m.value() {
+                    spills += c.value();
+                }
+            }
+        }
+        for child in plan.children() {
+            spills += total_spills(child);
+        }
+        spills
+    }
+    assert!(
+        total_spills(&plan) > 0,
+        "expected constrained memory pool to trigger spilling in Single mode"
+    );
+
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 5);
+    for batch in &batches {
+        let k1s = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let k2s = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let cnts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let (k1, k2, cnt) = (k1s.value(row), k2s.value(row), cnts.value(row));
+            assert_eq!(
+                cnt, num_batches as i64,
+                "returned group ({k1}, {k2}) must have exact full-input COUNT(*)={num_batches} after spilling"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Regression test for REV-001: spilling under `LimitedGroups` in `Partial -> Final`
+/// mode must never clear the frozen group selection and admit previously discarded
+/// keys with incomplete aggregates.
+#[tokio::test]
+async fn test_limited_groups_spill_exactness_partial_final_mode() -> Result<()> {
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_physical_plan::metrics::MetricValue;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    // Split across 2 partitions with `repartition_aggregations = false` so the
+    // physical plan is Partial (2 partitions) -> CoalescePartitions -> Final (1 partition).
+    // With `LIMIT 2`, Final freezes 2 groups (~50 KiB each, ~100 KiB combined > 80 KiB pool),
+    // forcing Final to spill while each individual group fits in sorted spill replay.
+    let payload = "y".repeat(2560);
+    let batches_per_partition = 10usize;
+    let mut part0 = Vec::with_capacity(batches_per_partition);
+    let mut part1 = Vec::with_capacity(batches_per_partition);
+    for _ in 0..batches_per_partition {
+        part0.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 0])),
+                Arc::new(Int64Array::from(vec![1, 2, 0])),
+                Arc::new(StringArray::from(vec![
+                    payload.as_str(),
+                    payload.as_str(),
+                    "a",
+                ])),
+            ],
+        )?);
+        part1.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2])),
+                Arc::new(Int64Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "a",
+                    payload.as_str(),
+                    payload.as_str(),
+                ])),
+            ],
+        )?);
+    }
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(80 * 1024)))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
+    let cfg = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_batch_size(3)
+        .with_repartition_aggregations(false)
+        .set_bool("datafusion.execution.enable_migration_aggregate", true);
+    let ctx = SessionContext::new_with_config_rt(cfg, runtime);
+    ctx.register_table(
+        "t",
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            Arc::clone(&schema),
+            vec![part0, part1],
+        )?),
+    )?;
+
+    let sql = "SELECT k1, k2, COUNT(*) AS cnt, STRING_AGG(payload, ',') AS joined \
+               FROM t GROUP BY k1, k2 LIMIT 2";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+
+    fn total_final_spills(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let mut spills = 0;
+        if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+            && matches!(
+                agg.mode(),
+                AggregateMode::Final | AggregateMode::FinalPartitioned
+            )
+            && let Some(metrics) = agg.metrics()
+        {
+            for m in metrics.iter() {
+                if let MetricValue::SpillCount(c) = m.value() {
+                    spills += c.value();
+                }
+            }
+        }
+        for child in plan.children() {
+            spills += total_final_spills(child);
+        }
+        spills
+    }
+    assert!(
+        total_final_spills(&plan) > 0,
+        "expected constrained memory pool to trigger spilling in Final mode"
+    );
+
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 2);
+    let expected_cnt = (batches_per_partition * 2) as i64;
+    for batch in &batches {
+        let k1s = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let k2s = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let cnts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let (k1, k2, cnt) = (k1s.value(row), k2s.value(row), cnts.value(row));
+            assert_eq!(
+                cnt, expected_cnt,
+                "returned group ({k1}, {k2}) must have exact full-input COUNT(*)={expected_cnt} after Final spill"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Regression test for REV-003: verifies `LimitedGroups` enforces the `<= N`
+/// retained-group bound and exact aggregate values on single-column integer,
+/// single-column `Utf8View`, and multi-column schemas with `> N` distinct keys
+/// and late duplicates.
+#[tokio::test]
+async fn test_limited_groups_single_column_int_utf8view_and_multi_column_bound_and_exactness()
+-> Result<()> {
+    use arrow::array::{Int64Array, RecordBatch, StringViewArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k_int", DataType::Int64, false),
+        Field::new("k_view", DataType::Utf8View, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    // 50 distinct keys repeated 4 times across 4 separate batches so late
+    // duplicates arrive after the group set freezes at LIMIT 5.
+    let distinct = 50i64;
+    let repeats = 4i64;
+    let mut input_batches = Vec::new();
+    for _ in 0..repeats {
+        input_batches.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..distinct)),
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..distinct).map(|k| format!("view-key-{k:04}-non-inline")),
+                )),
+                Arc::new(Int64Array::from_iter_values((0..distinct).map(|k| k + 1))),
+            ],
+        )?);
+    }
+
+    let cfg = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(50)
+        .set_bool("datafusion.execution.enable_migration_aggregate", true);
+    let ctx = SessionContext::new_with_config(cfg);
+    ctx.register_table(
+        "t",
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            Arc::clone(&schema),
+            vec![input_batches],
+        )?),
+    )?;
+
+    fn max_agg_output_rows(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let mut max_rows = 0;
+        if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+            && let Some(rows) = agg
+                .metrics()
+                .and_then(|m| m.aggregate_by_name().output_rows())
+        {
+            max_rows = max_rows.max(rows);
+        }
+        for child in plan.children() {
+            max_rows = max_rows.max(max_agg_output_rows(child));
+        }
+        max_rows
+    }
+
+    let queries = [
+        (
+            "single_int",
+            "SELECT k_int, COUNT(*) AS cnt, SUM(v) AS total FROM t GROUP BY k_int LIMIT 5",
+        ),
+        (
+            "single_utf8view",
+            "SELECT k_view, COUNT(*) AS cnt, SUM(v) AS total FROM t GROUP BY k_view LIMIT 5",
+        ),
+        (
+            "multi_col",
+            "SELECT k_int, k_view, COUNT(*) AS cnt, SUM(v) AS total FROM t GROUP BY k_int, k_view LIMIT 5",
+        ),
+    ];
+
+    for (label, sql) in queries {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 5, "{label}: expected 5 output rows");
+        assert!(
+            max_agg_output_rows(&plan) <= 5,
+            "{label}: AggregateExec must bound retained/emitted groups to <= 5, got {}",
+            max_agg_output_rows(&plan)
+        );
+
+        for batch in &batches {
+            let cnt_col = batch
+                .column(batch.num_columns() - 2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let sum_col = batch
+                .column(batch.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(
+                    cnt_col.value(row),
+                    repeats,
+                    "{label}: exact COUNT(*)={repeats} required for every retained group"
+                );
+                assert_eq!(
+                    sum_col.value(row) % repeats,
+                    0,
+                    "{label}: exact SUM(v) must be divisible by {repeats}"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}

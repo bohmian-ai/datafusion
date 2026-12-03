@@ -2,7 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Stop unordered DISTINCT aggregation once enough groups have been found.
+//! Pushes unordered `LIMIT` bounds into adjacent `AggregateExec` nodes:
+//! - `DistinctLimit`: stops unordered `SELECT DISTINCT` / aggregate-free `GROUP BY`
+//!   early once `limit` distinct keys have been found.
+//! - `LimitedGroups`: freezes the group set of an unordered `GROUP BY ... LIMIT n`
+//!   with aggregate expressions in the `Final`/`Single` stage while continuing to
+//!   accumulate every matching row for the frozen groups.
 
 use std::sync::Arc;
 
@@ -20,17 +25,26 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 
 use crate::PhysicalOptimizerRule;
 
-/// Pushes a soft limit into unordered DISTINCT aggregations. For
-/// `SELECT DISTINCT a FROM t LIMIT 10`, any ten distinct values are sufficient:
-/// later rows cannot change the groups already found. The same reasoning applies
-/// to `GROUP BY a` without aggregate expressions. Aggregates such as `SUM` need
-/// every row in each group.
+/// Pushes unordered `LIMIT` bounds into adjacent [`AggregateExec`] nodes in two
+/// modes:
 ///
-/// Each partial stage can also stop after finding ten distinct keys: those keys
-/// remain distinct in the final stage, even if other partitions contribute
-/// duplicates.
+/// 1. **`DistinctLimit` (aggregate-free `DISTINCT` / `GROUP BY`)**: For
+///    `SELECT DISTINCT a FROM t LIMIT 10`, any ten distinct values are sufficient:
+///    later rows cannot change the groups already found. Both `Partial` and
+///    `Final` stages receive a soft limit and can stop reading input early once
+///    enough distinct keys exist.
 ///
-/// Before:
+/// 2. **`LimitedGroups` (unordered `GROUP BY ... LIMIT n` with aggregates)**:
+///    For `SELECT k, COUNT(*) FROM t GROUP BY k LIMIT 10` (with an optional
+///    1-to-1 `ProjectionExec` between the limit and aggregate), only the
+///    `Final`, `FinalPartitioned`, `Single`, or `SinglePartitioned` stage freezes
+///    its group set at `limit` distinct keys (when the grouping schema supports
+///    bounded interning). Unlike `DistinctLimit`, input consumption does **not**
+///    stop early: every subsequent row matching one of the frozen groups
+///    continues to update its accumulators (including across spills, where the
+///    frozen key set is preserved) so every returned aggregate value is exact.
+///
+/// Before (`DistinctLimit`):
 ///
 /// ```txt
 /// Limit(10)
@@ -39,7 +53,7 @@ use crate::PhysicalOptimizerRule;
 ///       Scan
 /// ```
 ///
-/// After:
+/// After (`DistinctLimit`):
 ///
 /// ```txt
 /// Limit(10)
@@ -50,26 +64,20 @@ use crate::PhysicalOptimizerRule;
 ///
 /// # What this rule assumes
 ///
-/// This rule assumes the logical aggregate only have one shape showed below, this
-/// is what the current physical planning produces.
-///
-/// ```txt
-/// Limit
-///   AggregateExec(mode=Final)
-///     AggregateExec(mode=Partial)
-/// ```
-///
-/// If future changes or extensions produce a different shape, this rule skips the
-/// rewrite rather than reporting an error, potentially missing an optimization
-/// opportunity.
+/// This rule matches a `LocalLimitExec` or `GlobalLimitExec` (with no required
+/// or output ordering) directly above an eligible `AggregateExec`, or above a
+/// `ProjectionExec` directly wrapping an eligible `AggregateExec` for
+/// `LimitedGroups`. Unrecognized plan shapes or unsupported grouping schemas are
+/// left unchanged rather than reporting an error.
 ///
 /// # What this rule promises
 ///
-/// Immediately after an eligible rewrite, both stages have a soft-limit hint.
-/// Otherwise, this rule leaves both stages unchanged.
-///
-/// If a later rule removes the limit, it won't affect correctness, but it may
-/// miss an optimization opportunity.
+/// - For `DistinctLimit`, both `Final` and `Partial` stages receive the soft
+///   limit atomically.
+/// - For `LimitedGroups`, only the `Final`/`Single` stage is specialized (leaving
+///   any upstream `Partial` stage unrestricted), and only when the grouping key
+///   schema supports bounded interning.
+/// - If a later rule removes the limit, correctness is preserved.
 #[derive(Debug)]
 pub struct LimitedDistinctAggregation {}
 
@@ -79,7 +87,13 @@ impl LimitedDistinctAggregation {
         Self {}
     }
 
-    /// Rewrite a limit and its immediately adjacent final/partial aggregate pair.
+    /// Rewrites a limit and its immediately adjacent aggregate (or
+    /// `ProjectionExec` -> `AggregateExec`) into `DistinctLimit` or
+    /// `LimitedGroups` when eligible.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from rebuilding child plans via `replace_children`.
     fn transform_limit(
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {

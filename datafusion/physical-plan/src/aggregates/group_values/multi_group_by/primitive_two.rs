@@ -6,12 +6,14 @@
 //! columns packed into a compact `u128` key with adaptive two-level radix
 //! partitioning.
 
+use std::hash::BuildHasher;
 use std::mem::size_of;
 
 use arrow::array::{Array, ArrayData, ArrayRef, NullBufferBuilder, make_array};
 use arrow::buffer::Buffer;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::Result;
+use datafusion_common::hash_utils::RandomState;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use hashbrown::hash_table::HashTable;
@@ -32,34 +34,48 @@ const BUCKET_SHIFT: u32 = 56;
 /// hashbrown's top-7-bit H2 SIMD tag retains full entropy.
 const TWO_LEVEL_HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// Extracts the radix bucket index (`0..256`) from the top 8 bits of `hash`.
 #[inline]
 fn two_level_bucket(hash: u64) -> usize {
     (hash >> BUCKET_SHIFT) as usize
 }
 
+/// Remixes `hash` with [`TWO_LEVEL_HASH_MIX`] so hashbrown's top-7-bit H2 SIMD
+/// tag retains full entropy inside a two-level radix sub-table.
 #[inline]
 fn two_level_sub_hash(hash: u64) -> u64 {
     hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
 }
 
-/// Fast, full-avalanche 64-bit hash for a packed `u128` key.
+/// Keyed 64-bit hash for a packed `u128` primitive-pair key.
+///
+/// Uses `aHash` via [`RandomState::hash_one`] so neither half can linearly
+/// cancel the other under correlated or affine inputs.
 #[inline]
-fn hash_u128(key: u128, seed: u64) -> u64 {
-    let lo = (key as u64) ^ seed;
-    let hi = ((key >> 64) as u64).wrapping_mul(TWO_LEVEL_HASH_MIX);
-    let mut h = lo ^ hi;
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
+fn hash_u128(key: u128, random_state: &RandomState) -> u64 {
+    #[cfg(not(feature = "force_hash_collisions"))]
+    {
+        random_state.hash_one(key)
+    }
+    #[cfg(feature = "force_hash_collisions")]
+    {
+        let _ = (key, random_state);
+        0
+    }
 }
 
-/// Fast 64-bit hash for single-side nullable `u64` keys.
+/// Keyed 64-bit hash for single-side nullable `u64` keys.
 #[inline]
-fn hash_u64(key: u64, seed: u64) -> u64 {
-    let mut h = key ^ seed;
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
+fn hash_u64(key: u64, random_state: &RandomState) -> u64 {
+    #[cfg(not(feature = "force_hash_collisions"))]
+    {
+        random_state.hash_one(key)
+    }
+    #[cfg(feature = "force_hash_collisions")]
+    {
+        let _ = (key, random_state);
+        0
+    }
 }
 
 /// Fixed-width byte representation supported by [`GroupValuesTwoPrimitive`].
@@ -102,6 +118,7 @@ enum RawValues {
 }
 
 impl RawValues {
+    /// Creates an empty typed value buffer for `width`.
     fn new(width: PrimWidth) -> Self {
         match width {
             PrimWidth::W1 => Self::W1(Vec::new()),
@@ -111,6 +128,7 @@ impl RawValues {
         }
     }
 
+    /// Returns the number of stored elements.
     #[inline]
     fn len(&self) -> usize {
         match self {
@@ -121,6 +139,7 @@ impl RawValues {
         }
     }
 
+    /// Appends the low bits of `v` truncated to this column's native width.
     #[inline]
     fn push_u64(&mut self, v: u64) {
         match self {
@@ -131,6 +150,7 @@ impl RawValues {
         }
     }
 
+    /// Returns the heap allocation size in bytes.
     fn size(&self) -> usize {
         match self {
             Self::W1(v) => v.allocated_size(),
@@ -140,6 +160,7 @@ impl RawValues {
         }
     }
 
+    /// Clears all stored values and shrinks capacity to at most `num_rows`.
     fn clear_shrink(&mut self, num_rows: usize) {
         match self {
             Self::W1(v) => {
@@ -161,6 +182,7 @@ impl RawValues {
         }
     }
 
+    /// Shrinks the backing vector capacity to fit its current length.
     fn shrink_to_fit(&mut self) {
         match self {
             Self::W1(v) => v.shrink_to_fit(),
@@ -170,6 +192,7 @@ impl RawValues {
         }
     }
 
+    /// Moves all stored elements out into an Arrow [`Buffer`], returning `(buffer, len)`.
     fn take_all_buffer(&mut self) -> (Buffer, usize) {
         match self {
             Self::W1(v) => {
@@ -195,6 +218,8 @@ impl RawValues {
         }
     }
 
+    /// Splits off the first `n` elements into an Arrow [`Buffer`], leaving the
+    /// remaining tail shifted down to index `0`.
     fn take_first_buffer(&mut self, n: usize) -> Buffer {
         match self {
             Self::W1(v) => {
@@ -220,6 +245,8 @@ impl RawValues {
         }
     }
 
+    /// Copies the elements at `indices` into a new Arrow [`Buffer`] without
+    /// mutating the stored values.
     fn gather_buffer(&self, indices: impl Iterator<Item = usize>) -> (Buffer, usize) {
         let cap = indices.size_hint().0;
         match self {
@@ -268,6 +295,7 @@ struct PrimitiveColumnStorage {
 }
 
 impl PrimitiveColumnStorage {
+    /// Creates an empty column buffer for `data_type` with byte width `width`.
     fn new(data_type: DataType, width: PrimWidth) -> Self {
         Self {
             data_type,
@@ -276,36 +304,47 @@ impl PrimitiveColumnStorage {
         }
     }
 
+    /// Returns the number of stored group rows (including nulls).
     #[inline]
     fn len(&self) -> usize {
         self.values.len()
     }
 
+    /// Appends a non-null primitive value `v`.
     #[inline]
     fn push_value(&mut self, v: u64) {
         self.values.push_u64(v);
         self.nulls.append_non_null();
     }
 
+    /// Appends a null entry with a zeroed placeholder value.
     #[inline]
     fn push_null(&mut self) {
         self.values.push_u64(0);
         self.nulls.append_null();
     }
 
+    /// Returns total heap bytes retained by values and null bitmap.
     fn size(&self) -> usize {
         self.values.size() + self.nulls.allocated_size()
     }
 
+    /// Clears all stored values and null state, shrinking to `num_rows`.
     fn clear_shrink(&mut self, num_rows: usize) {
         self.values.clear_shrink(num_rows);
         self.nulls = NullBufferBuilder::new(num_rows);
     }
 
+    /// Shrinks the value buffer capacity to fit its current length.
     fn shrink_to_fit(&mut self) {
         self.values.shrink_to_fit();
     }
 
+    /// Emits all stored rows as an Arrow array and resets this column to empty.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ArrayData::try_new`] validation error.
     fn emit_all(&mut self) -> Result<ArrayRef> {
         let (buffer, len) = self.values.take_all_buffer();
         let nulls = self.nulls.finish();
@@ -320,6 +359,12 @@ impl PrimitiveColumnStorage {
         Ok(make_array(data))
     }
 
+    /// Emits the first `n` stored rows as an Arrow array and shifts the
+    /// remaining rows down to index `0`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ArrayData::try_new`] validation error.
     fn emit_first(&mut self, n: usize) -> Result<ArrayRef> {
         let total = self.len();
         let buffer = self.values.take_first_buffer(n);
@@ -361,6 +406,12 @@ impl PrimitiveColumnStorage {
         Ok(make_array(data))
     }
 
+    /// Materializes selected rows in `selection` order without mutating stored
+    /// values or null flags.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ArrayData::try_new`] validation error.
     fn values_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
         let (buffer, len) = self.values.gather_buffer(selection.iter());
         let nulls = if let Some(validity) = self.nulls.as_slice() {
@@ -395,6 +446,7 @@ enum InputSlice<'a> {
 }
 
 impl<'a> InputSlice<'a> {
+    /// Reads the raw zero-extended `u64` bit pattern at `row`.
     #[inline]
     fn get(&self, row: usize) -> u64 {
         match self {
@@ -434,15 +486,19 @@ enum U128GroupTable {
 }
 
 impl U128GroupTable {
+    /// Creates an empty single-level `u128` hash table.
     fn new() -> Self {
         Self::Single(HashTable::new())
     }
 
+    /// Returns `true` once promoted to the 256-bucket two-level representation.
     #[cfg(test)]
     fn is_two_level(&self) -> bool {
         matches!(self, Self::TwoLevel { .. })
     }
 
+    /// Returns exact heap allocation size in bytes (including the boxed bucket
+    /// array in two-level mode).
     fn allocation_size(&self) -> usize {
         match self {
             Self::Single(t) => t.allocation_size(),
@@ -453,6 +509,7 @@ impl U128GroupTable {
         }
     }
 
+    /// Looks up `key` by its 64-bit `hash`, returning its group index if present.
     #[inline]
     fn find(&self, hash: u64, key: u128) -> Option<usize> {
         match self {
@@ -466,28 +523,37 @@ impl U128GroupTable {
         }
     }
 
+    /// Inserts a unique `(key, group_idx)` entry and promotes to two-level mode
+    /// at [`TWO_LEVEL_THRESHOLD`].
     #[inline]
-    fn insert_unique(&mut self, hash: u64, key: u128, group_idx: usize, seed: u64) {
+    fn insert_unique(
+        &mut self,
+        hash: u64,
+        key: u128,
+        group_idx: usize,
+        random_state: &RandomState,
+    ) {
         let entry = U128Entry { key, group_idx };
         match self {
             Self::Single(table) => {
-                table.insert_unique(hash, entry, |e| hash_u128(e.key, seed));
+                table.insert_unique(hash, entry, |e| hash_u128(e.key, random_state));
                 if table.len() >= TWO_LEVEL_THRESHOLD {
-                    self.promote_to_two_level(seed);
+                    self.promote_to_two_level(random_state);
                 }
             }
             Self::TwoLevel { buckets, len } => {
                 let bucket = &mut buckets[two_level_bucket(hash)];
                 bucket.insert_unique(two_level_sub_hash(hash), entry, |e| {
-                    two_level_sub_hash(hash_u128(e.key, seed))
+                    two_level_sub_hash(hash_u128(e.key, random_state))
                 });
                 *len += 1;
             }
         }
     }
 
+    /// Migrates all entries from the single flat table into 256 radix buckets.
     #[cold]
-    fn promote_to_two_level(&mut self, seed: u64) {
+    fn promote_to_two_level(&mut self, random_state: &RandomState) {
         let old = std::mem::replace(self, Self::Single(HashTable::new()));
         let Self::Single(mut table) = old else {
             *self = old;
@@ -507,16 +573,18 @@ impl U128GroupTable {
             .expect("NUM_BUCKETS tables constructed");
 
         for entry in table.drain() {
-            let h = hash_u128(entry.key, seed);
+            let h = hash_u128(entry.key, random_state);
             let bucket = &mut buckets[two_level_bucket(h)];
             bucket.insert_unique(two_level_sub_hash(h), entry, |e| {
-                two_level_sub_hash(hash_u128(e.key, seed))
+                two_level_sub_hash(hash_u128(e.key, random_state))
             });
         }
 
         *self = Self::TwoLevel { buckets, len };
     }
 
+    /// Removes entries with `group_idx < n` and shifts surviving group indices
+    /// down by `n` after `EmitTo::First(n)`.
     fn retain_shift(&mut self, n: usize) {
         match self {
             Self::Single(table) => {
@@ -545,19 +613,23 @@ impl U128GroupTable {
         }
     }
 
-    fn shrink_to_fit(&mut self, seed: u64) {
+    /// Shrinks the underlying table(s) to fit their current entries.
+    fn shrink_to_fit(&mut self, random_state: &RandomState) {
         match self {
             Self::Single(table) => {
-                table.shrink_to_fit(|e| hash_u128(e.key, seed));
+                table.shrink_to_fit(|e| hash_u128(e.key, random_state));
             }
             Self::TwoLevel { buckets, .. } => {
                 for bucket in buckets.iter_mut() {
-                    bucket.shrink_to_fit(|e| two_level_sub_hash(hash_u128(e.key, seed)));
+                    bucket.shrink_to_fit(|e| {
+                        two_level_sub_hash(hash_u128(e.key, random_state))
+                    });
                 }
             }
         }
     }
 
+    /// Resets the table back to an empty single-level table reserved for `num_rows`.
     fn clear_shrink(&mut self, num_rows: usize) {
         let mut fresh = HashTable::new();
         if num_rows > 0 {
@@ -587,8 +659,8 @@ pub struct GroupValuesTwoPrimitive {
     col1_only: HashTable<(u64, usize)>,
     /// Group index for `(None, None)`, if seen.
     both_null: Option<usize>,
-    /// Hash seed for this instance.
-    seed: u64,
+    /// Keyed hasher state for this instance.
+    random_state: RandomState,
 }
 
 impl GroupValuesTwoPrimitive {
@@ -623,7 +695,7 @@ impl GroupValuesTwoPrimitive {
             col0_only: HashTable::new(),
             col1_only: HashTable::new(),
             both_null: None,
-            seed: 0x517C_C1B7_2722_0A95,
+            random_state: crate::aggregates::AGGREGATION_HASH_SEED,
         }
     }
 }
@@ -644,7 +716,7 @@ impl GroupValues for GroupValuesTwoPrimitive {
         let slice0 = extract_input_slice(&data0.buffers()[0], self.width0, arr0.offset(), n_rows);
         let slice1 = extract_input_slice(&data1.buffers()[0], self.width1, arr1.offset(), n_rows);
 
-        let seed = self.seed;
+        let random_state = self.random_state.clone();
         let has_nulls = arr0.null_count() > 0 || arr1.null_count() > 0;
 
         if !has_nulls {
@@ -652,14 +724,14 @@ impl GroupValues for GroupValuesTwoPrimitive {
                 let v0 = slice0.get(row);
                 let v1 = slice1.get(row);
                 let key = (v0 as u128) | ((v1 as u128) << 64);
-                let h = hash_u128(key, seed);
+                let h = hash_u128(key, &random_state);
                 let group_idx = if let Some(idx) = self.table.find(h, key) {
                     idx
                 } else {
                     let idx = self.col0.len();
                     self.col0.push_value(v0);
                     self.col1.push_value(v1);
-                    self.table.insert_unique(h, key, idx, seed);
+                    self.table.insert_unique(h, key, idx, &random_state);
                     idx
                 };
                 groups.push(group_idx);
@@ -675,20 +747,20 @@ impl GroupValues for GroupValuesTwoPrimitive {
                         let v0 = slice0.get(row);
                         let v1 = slice1.get(row);
                         let key = (v0 as u128) | ((v1 as u128) << 64);
-                        let h = hash_u128(key, seed);
+                        let h = hash_u128(key, &random_state);
                         if let Some(idx) = self.table.find(h, key) {
                             idx
                         } else {
                             let idx = self.col0.len();
                             self.col0.push_value(v0);
                             self.col1.push_value(v1);
-                            self.table.insert_unique(h, key, idx, seed);
+                            self.table.insert_unique(h, key, idx, &random_state);
                             idx
                         }
                     }
                     (true, false) => {
                         let v0 = slice0.get(row);
-                        let h = hash_u64(v0, seed);
+                        let h = hash_u64(v0, &random_state);
                         if let Some(&(_, idx)) =
                             self.col0_only.find(h, |&(k, _)| k == v0)
                         {
@@ -697,14 +769,15 @@ impl GroupValues for GroupValuesTwoPrimitive {
                             let idx = self.col0.len();
                             self.col0.push_value(v0);
                             self.col1.push_null();
-                            self.col0_only
-                                .insert_unique(h, (v0, idx), |&(k, _)| hash_u64(k, seed));
+                            self.col0_only.insert_unique(h, (v0, idx), |&(k, _)| {
+                                hash_u64(k, &random_state)
+                            });
                             idx
                         }
                     }
                     (false, true) => {
                         let v1 = slice1.get(row);
-                        let h = hash_u64(v1, seed);
+                        let h = hash_u64(v1, &random_state);
                         if let Some(&(_, idx)) =
                             self.col1_only.find(h, |&(k, _)| k == v1)
                         {
@@ -713,8 +786,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
                             let idx = self.col0.len();
                             self.col0.push_null();
                             self.col1.push_value(v1);
-                            self.col1_only
-                                .insert_unique(h, (v1, idx), |&(k, _)| hash_u64(k, seed));
+                            self.col1_only.insert_unique(h, (v1, idx), |&(k, _)| {
+                                hash_u64(k, &random_state)
+                            });
                             idx
                         }
                     }
@@ -735,6 +809,10 @@ impl GroupValues for GroupValuesTwoPrimitive {
         }
 
         Ok(())
+    }
+
+    fn supports_limited_intern(&self) -> bool {
+        true
     }
 
     fn intern_limited(
@@ -759,7 +837,7 @@ impl GroupValues for GroupValuesTwoPrimitive {
         let slice1 =
             extract_input_slice(&data1.buffers()[0], self.width1, arr1.offset(), n_rows);
 
-        let seed = self.seed;
+        let random_state = self.random_state.clone();
         let has_nulls = arr0.null_count() > 0 || arr1.null_count() > 0;
         let mut skipped_any = false;
 
@@ -768,14 +846,14 @@ impl GroupValues for GroupValuesTwoPrimitive {
                 let v0 = slice0.get(row);
                 let v1 = slice1.get(row);
                 let key = (v0 as u128) | ((v1 as u128) << 64);
-                let h = hash_u128(key, seed);
+                let h = hash_u128(key, &random_state);
                 if let Some(idx) = self.table.find(h, key) {
                     groups.push(idx);
                 } else if self.col0.len() < max_groups {
                     let idx = self.col0.len();
                     self.col0.push_value(v0);
                     self.col1.push_value(v1);
-                    self.table.insert_unique(h, key, idx, seed);
+                    self.table.insert_unique(h, key, idx, &random_state);
                     groups.push(idx);
                 } else {
                     groups.push(usize::MAX);
@@ -793,14 +871,14 @@ impl GroupValues for GroupValuesTwoPrimitive {
                         let v0 = slice0.get(row);
                         let v1 = slice1.get(row);
                         let key = (v0 as u128) | ((v1 as u128) << 64);
-                        let h = hash_u128(key, seed);
+                        let h = hash_u128(key, &random_state);
                         if let Some(idx) = self.table.find(h, key) {
                             idx
                         } else if self.col0.len() < max_groups {
                             let idx = self.col0.len();
                             self.col0.push_value(v0);
                             self.col1.push_value(v1);
-                            self.table.insert_unique(h, key, idx, seed);
+                            self.table.insert_unique(h, key, idx, &random_state);
                             idx
                         } else {
                             skipped_any = true;
@@ -809,7 +887,7 @@ impl GroupValues for GroupValuesTwoPrimitive {
                     }
                     (true, false) => {
                         let v0 = slice0.get(row);
-                        let h = hash_u64(v0, seed);
+                        let h = hash_u64(v0, &random_state);
                         if let Some(&(_, idx)) =
                             self.col0_only.find(h, |&(k, _)| k == v0)
                         {
@@ -818,8 +896,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
                             let idx = self.col0.len();
                             self.col0.push_value(v0);
                             self.col1.push_null();
-                            self.col0_only
-                                .insert_unique(h, (v0, idx), |&(k, _)| hash_u64(k, seed));
+                            self.col0_only.insert_unique(h, (v0, idx), |&(k, _)| {
+                                hash_u64(k, &random_state)
+                            });
                             idx
                         } else {
                             skipped_any = true;
@@ -828,7 +907,7 @@ impl GroupValues for GroupValuesTwoPrimitive {
                     }
                     (false, true) => {
                         let v1 = slice1.get(row);
-                        let h = hash_u64(v1, seed);
+                        let h = hash_u64(v1, &random_state);
                         if let Some(&(_, idx)) =
                             self.col1_only.find(h, |&(k, _)| k == v1)
                         {
@@ -837,8 +916,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
                             let idx = self.col0.len();
                             self.col0.push_null();
                             self.col1.push_value(v1);
-                            self.col1_only
-                                .insert_unique(h, (v1, idx), |&(k, _)| hash_u64(k, seed));
+                            self.col1_only.insert_unique(h, (v1, idx), |&(k, _)| {
+                                hash_u64(k, &random_state)
+                            });
                             idx
                         } else {
                             skipped_any = true;
@@ -946,12 +1026,14 @@ impl GroupValues for GroupValuesTwoPrimitive {
     }
 
     fn shrink_to_fit(&mut self) {
-        let seed = self.seed;
+        let random_state = self.random_state.clone();
         self.col0.shrink_to_fit();
         self.col1.shrink_to_fit();
-        self.table.shrink_to_fit(seed);
-        self.col0_only.shrink_to_fit(|&(k, _)| hash_u64(k, seed));
-        self.col1_only.shrink_to_fit(|&(k, _)| hash_u64(k, seed));
+        self.table.shrink_to_fit(&random_state);
+        self.col0_only
+            .shrink_to_fit(|&(k, _)| hash_u64(k, &random_state));
+        self.col1_only
+            .shrink_to_fit(|&(k, _)| hash_u64(k, &random_state));
     }
 }
 
@@ -1074,5 +1156,63 @@ mod tests {
         assert_eq!(emitted[0].as_primitive::<Int64Type>(), c0.as_primitive::<Int64Type>());
         assert_eq!(emitted[1].as_primitive::<Date32Type>(), c1.as_primitive::<Date32Type>());
         assert!(!gv.table.is_two_level());
+    }
+
+    #[test]
+    fn test_two_primitive_collision_family_distribution_and_promotion() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt64, false),
+            Field::new("b", DataType::UInt64, false),
+        ]));
+        let mut gv = GroupValuesTwoPrimitive::new(schema);
+
+        // Verify the old linear-XOR cancellation family `col0 = b * C, col1 = b`
+        // distributes across many radix buckets rather than collapsing to one.
+        let mut seen_buckets = std::collections::HashSet::new();
+        for b in 0..1_024u64 {
+            let col0 = b.wrapping_mul(TWO_LEVEL_HASH_MIX);
+            let key = (col0 as u128) | ((b as u128) << 64);
+            seen_buckets.insert(two_level_bucket(hash_u128(key, &gv.random_state)));
+        }
+        assert!(
+            seen_buckets.len() > 100,
+            "expected collision-family hashes to spread across >100 buckets, got {}",
+            seen_buckets.len()
+        );
+
+        // Insert collision-family pairs before and across two-level promotion,
+        // verifying distinctness and exact duplicate lookup.
+        let n = TWO_LEVEL_THRESHOLD + 512;
+        let c0: ArrayRef = Arc::new(arrow::array::UInt64Array::from_iter_values(
+            (0..n as u64).map(|b| b.wrapping_mul(TWO_LEVEL_HASH_MIX)),
+        ));
+        let c1: ArrayRef = Arc::new(arrow::array::UInt64Array::from_iter_values(0..n as u64));
+
+        // First insert a pre-promotion slice.
+        let mut groups = Vec::new();
+        gv.intern(&[c0.slice(0, 1_024), c1.slice(0, 1_024)], &mut groups)
+            .unwrap();
+        assert!(!gv.table.is_two_level());
+        assert_eq!(gv.len(), 1_024);
+        assert_eq!(groups, (0..1_024).collect::<Vec<_>>());
+
+        // Duplicate lookup before promotion.
+        let mut dup_groups = Vec::new();
+        gv.intern(&[c0.slice(0, 1_024), c1.slice(0, 1_024)], &mut dup_groups)
+            .unwrap();
+        assert_eq!(dup_groups, groups);
+        assert_eq!(gv.len(), 1_024);
+
+        // Insert the remainder to trigger two-level promotion.
+        gv.intern(&[c0.slice(1_024, n - 1_024), c1.slice(1_024, n - 1_024)], &mut groups)
+            .unwrap();
+        assert!(gv.table.is_two_level());
+        assert_eq!(gv.len(), n);
+        assert_eq!(groups, (1_024..n).collect::<Vec<_>>());
+
+        // Duplicate lookup after promotion.
+        gv.intern(&[c0, c1], &mut dup_groups).unwrap();
+        assert_eq!(dup_groups, (0..n).collect::<Vec<_>>());
+        assert_eq!(gv.len(), n);
     }
 }

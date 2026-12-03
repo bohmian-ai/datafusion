@@ -707,9 +707,11 @@ impl FinalHashAggregateStream {
                 // Move all current states into one fully group-key-sorted spill run.
                 Err(e @ DataFusionError::ResourcesExhausted(_)) => {
                     // OOM and don't support spilling from configuration
-                    let spill_context = spill_context.as_mut().ok_or_else(|| e.context(
-                        "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
-                    ))?;
+                    let Some(spill_context) = spill_context.as_mut() else {
+                        return Err(e.context(
+                            "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
+                        ));
+                    };
 
                     // Sanity check: impossible to OOM when there is no group aggregated.
                     assert_ne_or_internal_err!(
@@ -722,18 +724,28 @@ impl FinalHashAggregateStream {
 
                     // Go to the next state to perform spilling the aggregated
                     // groups so far.
-                    let result = hash_table
-                        .take_state_batch()
-                        .and_then(|batch| spill_context.sort_and_spill(batch));
+                    let state_batch = hash_table.take_state_batch()?;
+                    if state_batch.is_none() {
+                        return Err(e.context(
+                            "Final hash aggregate cannot spill additional state while preserving frozen groups",
+                        ));
+                    }
+                    let result = spill_context.sort_and_spill(state_batch);
 
                     // Spilling shrinks the aggregate table and releases its accumulated
                     // memory. Update the reservation accordingly.
                     self.reservation
                         .try_resize(hash_table.memory_size())
-                        .map_err(|e| {
-                            e.context(
-                                "Decreasing allocation after spilling should succeed",
-                            )
+                        .map_err(|resize_err| {
+                            if hash_table.preserves_frozen_groups_on_spill() {
+                                resize_err.context(
+                                    "Final hash aggregate cannot free enough memory without discarding frozen groups",
+                                )
+                            } else {
+                                resize_err.context(
+                                    "Decreasing allocation after spilling should succeed",
+                                )
+                            }
                         })?;
 
                     result?;

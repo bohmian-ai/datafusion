@@ -352,13 +352,25 @@ impl Aggregating {
                         0,
                         "Single hash aggregate ran out of memory with no aggregated groups"
                     );
-                    spill_context.sort_and_spill(self.hash_table.take_state_batch()?)?;
+                    let state_batch = self.hash_table.take_state_batch()?;
+                    if state_batch.is_none() {
+                        return Err(oom.context(
+                            "Single hash aggregate cannot spill additional state while preserving frozen groups",
+                        ));
+                    }
+                    spill_context.sort_and_spill(state_batch)?;
                     reservation
                         .try_resize(self.hash_table.memory_size())
                         .map_err(|e| {
-                            e.context(
-                                "Decreasing allocation after spilling should succeed",
-                            )
+                            if self.hash_table.preserves_frozen_groups_on_spill() {
+                                e.context(
+                                    "Single hash aggregate cannot free enough memory without discarding frozen groups",
+                                )
+                            } else {
+                                e.context(
+                                    "Decreasing allocation after spilling should succeed",
+                                )
+                            }
                         })?;
                     continue;
                 }
