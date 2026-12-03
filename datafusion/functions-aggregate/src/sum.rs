@@ -4,15 +4,18 @@
 
 //! Defines `SUM` and `SUM DISTINCT` aggregate accumulators
 
-use arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, ArrowNumericType, AsArray};
+use arrow::array::{
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowNumericType, AsArray, BooleanArray,
+    PrimitiveArray,
+};
 use arrow::datatypes::Field;
 use arrow::datatypes::{
     ArrowNativeType, DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION,
     DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType, Decimal32Type,
     Decimal64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType,
     DurationMillisecondType, DurationNanosecondType, DurationSecondType, FieldRef,
-    Float64Type, Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit,
-    IntervalYearMonthType, TimeUnit, UInt64Type,
+    Float64Type, Int32Type, Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType,
+    IntervalUnit, IntervalYearMonthType, TimeUnit, UInt64Type,
 };
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::internal_err;
@@ -27,15 +30,17 @@ use datafusion_expr::expr_fn::cast;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
-    Accumulator, AggregateUDFImpl, Coercion, Documentation, Expr, GroupsAccumulator,
-    Operator, ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs, TypeSignature,
-    TypeSignatureClass, Volatility,
+    Accumulator, AggregateUDFImpl, Coercion, Documentation, EmitTo, Expr, GroupSelection,
+    GroupsAccumulator, Operator, ReversedUDAF, SetMonotonicity, Signature,
+    StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
 };
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::NullState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
+use std::sync::Arc;
 
 make_udaf_expr_and_func!(
     Sum,
@@ -298,13 +303,16 @@ impl AggregateUDFImpl for Sum {
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
-        !args.is_distinct && *args.expr_fields[0].data_type() != DataType::Int32
+        !args.is_distinct
     }
 
     fn create_groups_accumulator(
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
+        if *args.expr_fields[0].data_type() == DataType::Int32 {
+            return Ok(Box::new(Int32SumGroupsAccumulator::new()));
+        }
         macro_rules! helper {
             ($t:ty, $dt:expr) => {
                 Ok(Box::new(PrimitiveGroupsAccumulator::<$t, _>::new(
@@ -541,7 +549,7 @@ impl Accumulator for Int32SumAccumulator {
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let arr = values[0].as_primitive::<arrow::datatypes::Int32Type>();
+        let arr = values[0].as_primitive::<Int32Type>();
         if arr.is_empty() {
             return Ok(());
         }
@@ -651,6 +659,133 @@ impl Accumulator for Int32SlidingSumWrapper {
 
     fn size(&self) -> usize {
         size_of_val(self) + self.inner.size()
+    }
+}
+
+/// Vectorized [`GroupsAccumulator`] accumulating `Int32` inputs directly
+/// into `Int64` per-group sums without materializing an `Int64` cast buffer.
+#[derive(Debug)]
+struct Int32SumGroupsAccumulator {
+    values: Vec<i64>,
+    null_state: NullState,
+}
+
+impl Int32SumGroupsAccumulator {
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            null_state: NullState::new(),
+        }
+    }
+}
+
+impl GroupsAccumulator for Int32SumGroupsAccumulator {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        assert_eq!(values.len(), 1, "single argument to update_batch");
+        let input = values[0].as_primitive::<Int32Type>();
+        self.values.resize(total_num_groups, 0);
+        self.null_state.accumulate(
+            group_indices,
+            input,
+            opt_filter,
+            total_num_groups,
+            |group_index, new_value| {
+                self.values[group_index] =
+                    self.values[group_index].wrapping_add(i64::from(new_value));
+            },
+        );
+        Ok(())
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let values = emit_to.take_needed(&mut self.values);
+        let nulls = self.null_state.build(emit_to);
+        Ok(Arc::new(PrimitiveArray::<Int64Type>::new(
+            values.into(),
+            nulls,
+        )))
+    }
+
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.values.len())?;
+        let values: Vec<i64> = selection.iter().map(|index| self.values[index]).collect();
+        let nulls = self.null_state.build_preserving(selection)?;
+        Ok(Arc::new(PrimitiveArray::<Int64Type>::new(
+            values.into(),
+            nulls,
+        )))
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        self.evaluate(emit_to).map(|arr| vec![arr])
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.evaluate_preserving(selection).map(|arr| vec![arr])
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        assert_eq!(values.len(), 1, "single argument to merge_batch");
+        let input = values[0].as_primitive::<Int64Type>();
+        self.values.resize(total_num_groups, 0);
+        self.null_state.accumulate(
+            group_indices,
+            input,
+            None,
+            total_num_groups,
+            |group_index, new_value| {
+                self.values[group_index] =
+                    self.values[group_index].wrapping_add(new_value);
+            },
+        );
+        Ok(())
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let widened = arrow::compute::cast(&values[0], &DataType::Int64)?;
+        let out = match opt_filter {
+            None => widened,
+            Some(filter) => {
+                let input = widened.as_primitive::<Int64Type>();
+                let masked: PrimitiveArray<Int64Type> = input
+                    .iter()
+                    .zip(filter.iter())
+                    .map(|(v, keep)| if keep == Some(true) { v } else { None })
+                    .collect();
+                Arc::new(masked)
+            }
+        };
+        Ok(vec![out])
+    }
+
+    fn size(&self) -> usize {
+        self.values.capacity() * size_of::<i64>() + self.null_state.size()
     }
 }
 
@@ -775,11 +910,8 @@ impl SlidingDistinctSumAccumulator {
         }
     }
 
-    fn apply_valid_values<F>(
-        &mut self,
-        arr: &arrow::array::PrimitiveArray<Int64Type>,
-        mut op: F,
-    ) where
+    fn apply_valid_values<F>(&mut self, arr: &PrimitiveArray<Int64Type>, mut op: F)
+    where
         F: FnMut(&mut Self, i64),
     {
         if arr.null_count() == 0 {
