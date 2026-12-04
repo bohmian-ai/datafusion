@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Regex expressions
-use memchr::memchr;
+use memchr::{memchr, memchr2, memchr3};
 
 use crate::utils::transform_leaf_type_preserving_encoding;
 use arrow::array::ArrayDataBuilder;
@@ -271,16 +271,94 @@ enum PrefixAtom {
     Optional(Vec<u8>),
 }
 
-/// Fast direct extractor for anchored patterns of the form
-/// `^<ascii-prefix-with-optionals>([^<delim>]+)<delim>.*$` with replacement
-/// `${1}` and `limit == 1` (such as ClickBench Q28's URL domain extractor).
+/// Set of 1 to 3 ASCII delimiter bytes scanned with SIMD `memchr`/`memchr2`/`memchr3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DelimSet {
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+impl DelimSet {
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > 3 {
+            return None;
+        }
+        if !bytes.iter().all(|&b| is_plain_char_class_literal(b)) {
+            return None;
+        }
+        match bytes {
+            [a] => Some(Self::One(*a)),
+            [a, b] if a != b => Some(Self::Two(*a, *b)),
+            [a, b, c] if a != b && a != c && b != c => Some(Self::Three(*a, *b, *c)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn contains(self, byte: u8) -> bool {
+        match self {
+            Self::One(a) => byte == a,
+            Self::Two(a, b) => byte == a || byte == b,
+            Self::Three(a, b, c) => byte == a || byte == b || byte == c,
+        }
+    }
+
+    #[inline]
+    fn find(self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            Self::One(a) => memchr(a, haystack),
+            Self::Two(a, b) => memchr2(a, b, haystack),
+            Self::Three(a, b, c) => memchr3(a, b, c, haystack),
+        }
+    }
+
+    fn same_set(self, other: Self) -> bool {
+        let len = |s: Self| match s {
+            Self::One(_) => 1,
+            Self::Two(_, _) => 2,
+            Self::Three(_, _, _) => 3,
+        };
+        if len(self) != len(other) {
+            return false;
+        }
+        match self {
+            Self::One(a) => other.contains(a),
+            Self::Two(a, b) => other.contains(a) && other.contains(b),
+            Self::Three(a, b, c) => {
+                other.contains(a) && other.contains(b) && other.contains(c)
+            }
+        }
+    }
+}
+
+/// Trailing anchor/suffix shape after `([^<delims>]+)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuffixMode {
+    /// Required delimiter followed by `.*$` (e.g. `([^/]+)/.*$`).
+    RequiredDelimDotStar,
+    /// Optional delimiter followed by `.*$` (e.g. `([^/]+)(?:/.*)?$` or
+    /// `([^/?#]+)(?:[/?#].*)?$`).
+    OptionalDelimDotStar,
+    /// Directly anchored to end of string `$` (e.g. `^prefix([^/]+)$`).
+    EndOfString,
+}
+
+/// Fast direct extractor for anchored single-capture patterns of the form:
+/// - `^<ascii-prefix>([^<d>]+)<d>.*$`
+/// - `^<ascii-prefix>([^<delims>]+)(?:[<delims>].*)?$` / `(?:<d>.*)?$`
+/// - `^<ascii-prefix>([^<delims>]+)$`
+///
+/// Matches replacement `${1}` and `limit == 1` (such as ClickBench Q28's URL
+/// domain extractor).
 ///
 /// Replaces NFA/DFA execution with literal prefix matching + SIMD `memchr`
 /// while preserving 100% exact Rust `regex` semantics, including greedy
 /// backtracking of a trailing optional prefix and newline rejection in `.*$`.
 struct PrefixDelimExtractor {
     atoms: Vec<PrefixAtom>,
-    delim: u8,
+    delims: DelimSet,
+    suffix: SuffixMode,
 }
 
 impl PrefixDelimExtractor {
@@ -288,32 +366,52 @@ impl PrefixDelimExtractor {
     /// [`PrefixDelimExtractor`]; returns `None` if the pattern contains any
     /// construct outside the verified exact-equivalence subset.
     fn try_new(pattern: &str, replacement: &str) -> Option<Self> {
-        if replacement != "${1}" || !pattern.starts_with('^') || !pattern.ends_with(".*$")
-        {
+        if replacement != "${1}" || !pattern.starts_with('^') || !pattern.ends_with('$') {
             return None;
         }
-        let body = &pattern[1..pattern.len() - 3];
-        let body_bytes = body.as_bytes();
-        let &delim = body_bytes.last()?;
-        if !is_plain_ascii_literal(delim) || delim == b'\n' {
-            return None;
-        }
+        let body = &pattern.as_bytes()[1..pattern.len() - 1];
 
-        // Expect `([^<delim>]+)<delim>` (8 ASCII bytes) at the end of `body`.
-        if body_bytes.len() < 8 {
-            return None;
-        }
-        let capture_start = body_bytes.len() - 8;
-        let expected_tail = [b'(', b'[', b'^', delim, b']', b'+', b')', delim];
-        if body_bytes[capture_start..] != expected_tail {
-            return None;
-        }
+        // Locate the single negated-character-class capture `([^<delims>]+)`.
+        let cap_open = body.windows(3).position(|w| w == b"([^")?;
+        let class_start = cap_open + 3;
+        let rel_close = body[class_start..]
+            .windows(3)
+            .position(|w| w == b"]+)");
+        let cap_close = class_start + rel_close?;
+        let delims = DelimSet::from_bytes(&body[class_start..cap_close])?;
 
-        let prefix_bytes = &body_bytes[..capture_start];
+        let prefix_bytes = &body[..cap_open];
+        let suffix_bytes = &body[cap_close + 3..];
+
+        let suffix = match suffix_bytes {
+            [] => SuffixMode::EndOfString,
+            [d, b'.', b'*'] if delims == DelimSet::One(*d) => {
+                SuffixMode::RequiredDelimDotStar
+            }
+            [b'(', b'?', b':', d, b'.', b'*', b')', b'?']
+                if delims == DelimSet::One(*d) =>
+            {
+                SuffixMode::OptionalDelimDotStar
+            }
+            bytes
+                if bytes.starts_with(b"(?:[")
+                    && bytes.ends_with(b"].*)?")
+                    && bytes.len() > 9 =>
+            {
+                let suffix_class = &bytes[4..bytes.len() - 5];
+                let suffix_delims = DelimSet::from_bytes(suffix_class)?;
+                if !delims.same_set(suffix_delims) {
+                    return None;
+                }
+                SuffixMode::OptionalDelimDotStar
+            }
+            _ => return None,
+        };
+
         let atoms = parse_prefix_atoms(prefix_bytes)?;
 
         // Verify deterministic non-overlapping transitions and exact 1-step
-        // backtracking for an optional trailing atom before `([^<delim>]+)`.
+        // backtracking for an optional trailing atom before `([^<delims>]+)`.
         for i in 0..atoms.len() {
             if let PrefixAtom::Optional(opt) = &atoms[i] {
                 if opt.is_empty() {
@@ -328,13 +426,17 @@ impl PrefixDelimExtractor {
                         }
                         PrefixAtom::Optional(_) => return None,
                     }
-                } else if opt.contains(&delim) {
+                } else if opt.iter().any(|&b| delims.contains(b)) {
                     return None;
                 }
             }
         }
 
-        Some(Self { atoms, delim })
+        Some(Self {
+            atoms,
+            delims,
+            suffix,
+        })
     }
 
     /// Extracts capture group 1 as a sub-slice of `val`, or returns `val`
@@ -364,26 +466,51 @@ impl PrefixDelimExtractor {
             }
         }
 
-        let Some(rel_delim) = memchr(self.delim, &bytes[pos..]) else {
-            return val;
-        };
+        match self.delims.find(&bytes[pos..]) {
+            Some(rel_delim) => {
+                if self.suffix == SuffixMode::EndOfString {
+                    return val;
+                }
+                let (cap_start, delim_pos) = if rel_delim == 0 {
+                    if let Some(opt_start) = last_opt_start {
+                        (opt_start, pos)
+                    } else {
+                        return val;
+                    }
+                } else {
+                    (pos, pos + rel_delim)
+                };
 
-        let (cap_start, delim_pos) = if rel_delim == 0 {
-            if let Some(opt_start) = last_opt_start {
-                (opt_start, pos)
-            } else {
-                return val;
+                if memchr(b'\n', &bytes[delim_pos + 1..]).is_some() {
+                    return val;
+                }
+
+                &val[cap_start..delim_pos]
             }
-        } else {
-            (pos, pos + rel_delim)
-        };
-
-        if memchr(b'\n', &bytes[delim_pos + 1..]).is_some() {
-            return val;
+            None => match self.suffix {
+                SuffixMode::RequiredDelimDotStar => val,
+                SuffixMode::OptionalDelimDotStar | SuffixMode::EndOfString => {
+                    if pos == bytes.len() {
+                        if let Some(opt_start) = last_opt_start {
+                            &val[opt_start..pos]
+                        } else {
+                            val
+                        }
+                    } else {
+                        &val[pos..]
+                    }
+                }
+            },
         }
-
-        &val[cap_start..delim_pos]
     }
+}
+
+/// Returns `true` if `b` is a plain ASCII literal inside a `[...]` character
+/// class (excluding range/escape/bracket/newline characters).
+#[inline]
+fn is_plain_char_class_literal(b: u8) -> bool {
+    b.is_ascii()
+        && !matches!(b, b'\\' | b'[' | b']' | b'-' | b'^' | b'\n')
 }
 
 /// Returns `true` if `b` is an ASCII byte with no special meaning in regex syntax.
@@ -510,8 +637,10 @@ struct SingleCaptureGroup {
 /// and general single-capture-group (`\1`, `\2`, ...) zero-copy slicing, plus a
 /// reusable output scratch buffer to avoid per-row `String` allocations.
 struct OptimizedRegex {
-    /// Full regex used for the normal replacement path and as a correctness fallback.
-    re: Regex,
+    /// Full regex used for the normal replacement path and as a correctness
+    /// fallback. `None` when `prefix_delim` handles the pattern directly so
+    /// per-batch regex compilation is skipped completely.
+    re: Option<Regex>,
     /// Direct literal-prefix + `memchr` extractor when applicable.
     prefix_delim: Option<PrefixDelimExtractor>,
     /// Precomputed state for the direct-extraction regex fast path, when applicable.
@@ -527,14 +656,23 @@ struct OptimizedRegex {
 
 impl OptimizedRegex {
     /// Builds any reusable state needed by the extraction fast paths and buffer reuse.
-    fn new(re: Regex, limit: usize, pattern: &str, replacement: &str) -> Self {
-        let prefix_delim = if limit == 1 {
-            PrefixDelimExtractor::try_new(pattern, replacement)
-        } else {
-            None
-        };
+    fn try_new(limit: usize, pattern: &str, replacement: &str) -> Result<Self> {
+        if limit == 1
+            && let Some(extractor) = PrefixDelimExtractor::try_new(pattern, replacement)
+        {
+            return Ok(Self {
+                re: None,
+                prefix_delim: Some(extractor),
+                short_re: None,
+                single_capture: None,
+                scratch: String::new(),
+                has_dollar: true,
+            });
+        }
 
-        let short_re = if limit == 1 && prefix_delim.is_none() {
+        let re = compile_regex("regexp_replace", pattern, None)?;
+
+        let short_re = if limit == 1 {
             try_build_short_extract_regex(pattern, replacement).map(|short_re| {
                 let locs = short_re.capture_locations();
                 ShortRegex { short_re, locs }
@@ -543,26 +681,25 @@ impl OptimizedRegex {
             None
         };
 
-        let single_capture =
-            if limit == 1 && prefix_delim.is_none() && short_re.is_none() {
-                parse_single_capture_group(replacement)
-                    .filter(|&idx| idx < re.captures_len())
-                    .map(|group_idx| SingleCaptureGroup {
-                        group_idx,
-                        locs: re.capture_locations(),
-                    })
-            } else {
-                None
-            };
+        let single_capture = if limit == 1 && short_re.is_none() {
+            parse_single_capture_group(replacement)
+                .filter(|&idx| idx < re.captures_len())
+                .map(|group_idx| SingleCaptureGroup {
+                    group_idx,
+                    locs: re.capture_locations(),
+                })
+        } else {
+            None
+        };
 
-        Self {
-            re,
-            prefix_delim,
+        Ok(Self {
+            re: Some(re),
+            prefix_delim: None,
             short_re,
             single_capture,
             scratch: String::new(),
             has_dollar: replacement.contains('$'),
-        }
+        })
     }
 
     /// Replaces into `self.scratch` without per-row `String` allocation,
@@ -573,10 +710,14 @@ impl OptimizedRegex {
         limit: usize,
         replacement: &str,
     ) -> &'a str {
+        let re = self
+            .re
+            .as_ref()
+            .expect("re is always present when prefix_delim is None");
         if !self.has_dollar {
             // No capture expansion needed: DFA `find`/`find_iter` + direct copy.
             if limit == 1 {
-                let Some(m) = self.re.find(val) else {
+                let Some(m) = re.find(val) else {
                     return val;
                 };
                 if replacement.is_empty() {
@@ -593,7 +734,7 @@ impl OptimizedRegex {
                 self.scratch.push_str(&val[m.end()..]);
                 return &self.scratch;
             }
-            let mut it = self.re.find_iter(val).peekable();
+            let mut it = re.find_iter(val).peekable();
             if it.peek().is_none() {
                 return val;
             }
@@ -613,7 +754,7 @@ impl OptimizedRegex {
 
         // Capture expansion needed: reuse `self.scratch` across rows.
         if limit == 1 {
-            let Some(caps) = self.re.captures(val) else {
+            let Some(caps) = re.captures(val) else {
                 return val;
             };
             let m = caps.get(0).unwrap();
@@ -624,7 +765,7 @@ impl OptimizedRegex {
             return &self.scratch;
         }
 
-        let mut it = self.re.captures_iter(val).peekable();
+        let mut it = re.captures_iter(val).peekable();
         if it.peek().is_none() {
             return val;
         }
@@ -678,7 +819,11 @@ impl OptimizedRegex {
         if let Some(SingleCaptureGroup { group_idx, locs }) =
             self.single_capture.as_mut()
         {
-            if self.re.captures_read(locs, val).is_none() {
+            let re = self
+                .re
+                .as_ref()
+                .expect("re is always present when prefix_delim is None");
+            if re.captures_read(locs, val).is_none() {
                 return val;
             }
             let (m_start, m_end) = locs.get(0).unwrap();
@@ -971,13 +1116,11 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         None => (pattern.to_string(), 1),
     };
 
-    let re = compile_regex("regexp_replace", &pattern, None)?;
-
     // Replaces the posix groups in the replacement string
     // with rust ones.
     let replacement = regex_replace_posix_groups(replacement);
 
-    let mut opt_re = OptimizedRegex::new(re, limit, &pattern, &replacement);
+    let mut opt_re = OptimizedRegex::try_new(limit, &pattern, &replacement)?;
 
     let string_array_type = args[0].data_type();
     match string_array_type {
@@ -1933,5 +2076,107 @@ mod tests {
             "unreferenced input buffer should be compacted away"
         );
         assert_eq!(out_ci_view.data_buffers()[0].as_ptr(), first_buf_ptr);
+    }
+
+    #[test]
+    fn test_prefix_delim_extractor_extended_shapes_exact_regex_equivalence() {
+        let patterns = [
+            // Required single delimiter + .*$
+            r"^https?://(?:www\.)?([^/]+)/.*$",
+            // Optional single delimiter + .*$
+            r"^https?://(?:www\.)?([^/]+)(?:/.*)?$",
+            // Multi-delimiter negated class + optional suffix
+            r"^https?://(?:www\.)?([^/?#]+)(?:[/?#].*)?$",
+            // End-of-string anchored capture
+            r"^prefix:(?:opt_)?([^/]+)$",
+        ];
+
+        let corpus = [
+            "",
+            "/",
+            "http://",
+            "https://",
+            "http:///",
+            "https://www.",
+            "https://www./",
+            "https://www./path",
+            "https://www./path\nnext",
+            "http://example.com",
+            "https://example.com/",
+            "https://www.example.com/a/b/c",
+            "https://www.example.com?q=1&x=2",
+            "https://www.example.com#section",
+            "https://www.example.com/path?q=1#sec",
+            "https://www.example.com?q=1\nnewline",
+            "https://foo\nbar",
+            "https://foo\nbar/baz",
+            "HTTP://EXAMPLE.COM/path",
+            "https://www.日本語ドメイン.example.jp/パス/🚀",
+            "https://www.café.example.org?query=é",
+            "prefix:",
+            "prefix:opt_",
+            "prefix:opt_value",
+            "prefix:opt_a/b",
+            "prefix:plain_value",
+            "prefix:plain\nvalue",
+            "prefix:plain/slash",
+            "unrelated string",
+        ];
+
+        for pattern in patterns {
+            let extractor = PrefixDelimExtractor::try_new(pattern, "${1}")
+                .unwrap_or_else(|| panic!("expected PrefixDelimExtractor for {pattern}"));
+            let re = Regex::new(pattern).unwrap();
+
+            for &input in &corpus {
+                let actual = extractor.extract(input);
+                let expected = re.replacen(input, 1, "${1}");
+                assert_eq!(
+                    actual, expected.as_ref(),
+                    "mismatch for pattern={pattern:?} input={input:?}"
+                );
+            }
+        }
+
+        // Flags (`i`, `m`, `s`) must NOT match PrefixDelimExtractor and must
+        // fall back cleanly to the general regex engine with exact semantics.
+        for flagged in [
+            r"(?i)^https?://(?:www\.)?([^/]+)(?:/.*)?$",
+            r"(?m)^https?://(?:www\.)?([^/]+)(?:/.*)?$",
+            r"(?s)^https?://(?:www\.)?([^/]+)(?:/.*)?$",
+        ] {
+            assert!(
+                PrefixDelimExtractor::try_new(flagged, "${1}").is_none(),
+                "flagged pattern {flagged} must not use PrefixDelimExtractor"
+            );
+        }
+
+        // Verify zero-copy StringViewArray slicing + NULL handling end-to-end.
+        let mut builder = StringViewBuilder::with_capacity(5).with_fixed_block_size(256);
+        builder.append_value("https://www.very-long-domain-name.example.org?query=1");
+        builder.append_value("https://www.very-long-domain-name.example.org");
+        builder.append_value("https://www.");
+        builder.append_null();
+        builder.append_value("https://www.short.io#frag");
+        let input = builder.finish();
+        let input_buf_ptr = input.data_buffers()[0].as_ptr();
+
+        let out = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(input),
+            Arc::new(StringArray::from(vec![
+                r"^https?://(?:www\.)?([^/?#]+)(?:[/?#].*)?$",
+            ])),
+            Arc::new(StringArray::from(vec![r"\1"])),
+        ])
+        .unwrap();
+        let out_view = out.as_string_view();
+        out_view.to_data().validate_full().unwrap();
+        assert_eq!(out_view.value(0), "very-long-domain-name.example.org");
+        assert_eq!(out_view.value(1), "very-long-domain-name.example.org");
+        assert_eq!(out_view.value(2), "www.");
+        assert!(out_view.is_null(3));
+        assert_eq!(out_view.value(4), "short.io");
+        // Zero-copy: outlined results reference the exact input buffer.
+        assert_eq!(out_view.data_buffers()[0].as_ptr(), input_buf_ptr);
     }
 }

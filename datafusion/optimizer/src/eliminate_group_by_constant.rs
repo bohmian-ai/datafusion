@@ -7,10 +7,10 @@
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion_common::Result;
+use datafusion_common::{Column, Result};
 use datafusion_common::tree_node::Transformed;
 use datafusion_expr::{Aggregate, Expr, LogicalPlan, Projection, Volatility};
 
@@ -34,22 +34,61 @@ impl OptimizerRule for EliminateGroupByConstant {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
-                // Collect bare column references in GROUP BY
-                let group_by_columns: HashSet<&datafusion_common::Column> = aggregate
+                // Collect constant expressions projected directly below the
+                // aggregate so `GROUP BY const_col, real_col` can also be
+                // reduced to `GROUP BY real_col`.
+                let empty_columns: HashSet<&Column> = HashSet::new();
+                let projected_constants: HashMap<Column, Expr> =
+                    if let LogicalPlan::Projection(proj) = aggregate.input.as_ref() {
+                        proj.expr
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, expr)| {
+                                let mut unwrapped = expr;
+                                while let Expr::Alias(alias) = unwrapped {
+                                    unwrapped = alias.expr.as_ref();
+                                }
+                                if is_deterministic_of(unwrapped, &empty_columns) {
+                                    let (qualifier, field) =
+                                        proj.schema.qualified_field(i);
+                                    Some((
+                                        Column::from((qualifier, field)),
+                                        unwrapped.clone(),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+
+                // Collect non-constant bare column references in GROUP BY
+                let group_by_columns: HashSet<&Column> = aggregate
                     .group_expr
                     .iter()
                     .filter_map(|expr| match expr {
-                        Expr::Column(c) => Some(c),
+                        Expr::Column(c) if !projected_constants.contains_key(c) => {
+                            Some(c)
+                        }
                         _ => None,
                     })
                     .collect();
 
-                let is_redundant: Vec<bool> = aggregate
+                let replacement_exprs: Vec<Option<Expr>> = aggregate
                     .group_expr
                     .iter()
-                    .map(|expr| is_redundant_group_expr(expr, &group_by_columns))
+                    .map(|expr| match expr {
+                        Expr::Column(c) => projected_constants.get(c).cloned(),
+                        _ if is_redundant_group_expr(expr, &group_by_columns) => {
+                            Some(expr.clone())
+                        }
+                        _ => None,
+                    })
                     .collect();
-                let redundant_count = is_redundant.iter().filter(|r| **r).count();
+                let redundant_count =
+                    replacement_exprs.iter().filter(|r| r.is_some()).count();
                 // Return now if no simplification can be done. We also bail out
                 // if applying the optimization would eliminate all of the
                 // grouping expressions (e.g., GROUP BY on only constant
@@ -65,8 +104,8 @@ impl OptimizerRule for EliminateGroupByConstant {
                 let required = aggregate
                     .group_expr
                     .iter()
-                    .zip(&is_redundant)
-                    .filter(|(_, redundant)| !**redundant)
+                    .zip(&replacement_exprs)
+                    .filter(|(_, repl)| repl.is_none())
                     .map(|(expr, _)| expr.clone())
                     .collect();
                 let simplified_aggregate =
@@ -78,20 +117,15 @@ impl OptimizerRule for EliminateGroupByConstant {
                 // of it: an expression can refer to an input column through a
                 // name that the aggregate output does not carry, so a rebuilt
                 // projection does not always resolve. A redundant expression
-                // refers only to bare GROUP BY columns, which the simplified
-                // aggregate outputs unchanged.
+                // refers only to constants or bare GROUP BY columns, which the
+                // simplified aggregate outputs unchanged.
                 let mut projection_expr =
                     Vec::with_capacity(original_schema.fields().len());
                 let mut next_output = 0;
-                for (i, (expr, redundant)) in aggregate
-                    .group_expr
-                    .into_iter()
-                    .zip(is_redundant)
-                    .enumerate()
-                {
+                for (i, repl) in replacement_exprs.into_iter().enumerate() {
                     let (qualifier, field) = original_schema.qualified_field(i);
-                    let expr = if redundant {
-                        expr
+                    let expr = if let Some(const_or_redundant) = repl {
+                        const_or_redundant
                     } else {
                         let column =
                             Expr::from(simplified_schema.qualified_field(next_output));
@@ -138,7 +172,7 @@ impl OptimizerRule for EliminateGroupByConstant {
 /// column references in the GROUP BY.
 fn is_redundant_group_expr(
     expr: &Expr,
-    group_by_columns: &HashSet<&datafusion_common::Column>,
+    group_by_columns: &HashSet<&Column>,
 ) -> bool {
     // Bare column references are never redundant - they define the grouping
     if matches!(expr, Expr::Column(_)) {
@@ -151,7 +185,7 @@ fn is_redundant_group_expr(
 /// references are contained in `known_columns`.
 fn is_deterministic_of(
     expr: &Expr,
-    known_columns: &HashSet<&datafusion_common::Column>,
+    known_columns: &HashSet<&Column>,
 ) -> bool {
     match expr {
         Expr::Alias(e) => is_deterministic_of(&e.expr, known_columns),
@@ -265,7 +299,7 @@ mod tests {
         let plan = LogicalPlan::Aggregate(Aggregate::try_new(
             Arc::new(input),
             vec![
-                Expr::Column(datafusion_common::Column::new_unqualified("b")).alias("k"),
+                Expr::Column(Column::new_unqualified("b")).alias("k"),
                 col("m.a"),
                 col("m.a") + lit(1u32),
             ],
@@ -407,6 +441,37 @@ mod tests {
         assert_optimized_plan_equal!(plan, @r"
         Aggregate: groupBy=[[scalar_fn_mock(UInt32(123)), test.a]], aggr=[[count(test.c)]]
           TableScan: test
+        ")
+    }
+
+    #[test]
+    fn test_eliminate_projected_constant_group_key() -> Result<()> {
+        let scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(scan)
+            .project(vec![lit(1i64).alias("k"), col("a"), col("c")])?
+            .aggregate(vec![col("k"), col("a")], vec![count(col("c"))])?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Projection: Int64(1) AS k, test.a, count(test.c)
+          Aggregate: groupBy=[[test.a]], aggr=[[count(test.c)]]
+            Projection: Int64(1) AS k, test.a, test.c
+              TableScan: test
+        ")
+    }
+
+    #[test]
+    fn test_no_op_only_projected_constant_group_key() -> Result<()> {
+        let scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(scan)
+            .project(vec![lit(1i64).alias("k"), col("c")])?
+            .aggregate(vec![col("k")], vec![count(col("c"))])?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Aggregate: groupBy=[[k]], aggr=[[count(test.c)]]
+          Projection: Int64(1) AS k, test.c
+            TableScan: test
         ")
     }
 }

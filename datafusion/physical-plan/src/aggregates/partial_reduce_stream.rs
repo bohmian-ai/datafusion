@@ -442,9 +442,9 @@ mod tests {
         // One row per group so the state batch is emitted in 4 slices
         let num_groups = 4 * batch_size;
 
-        // Smaller than the building hash table (so pressure triggers) but large
+        // Smaller than the building table (so pressure triggers) but large
         // enough to hold the materialized state batch (so slicing can proceed)
-        let memory_limit = 100 * 1024;
+        let memory_limit = 56 * 1024;
         let (mut stream, input, runtime) = partial_reduce_stream_under_memory_limit(
             memory_limit,
             batch_size,
@@ -579,7 +579,7 @@ mod tests {
         let num_slices = 4;
         let num_groups = num_slices * batch_size;
 
-        let memory_limit = 100 * 1024;
+        let memory_limit = 56 * 1024;
         let (mut stream, input, runtime) = partial_reduce_stream_under_memory_limit(
             memory_limit,
             batch_size,

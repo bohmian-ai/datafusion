@@ -1290,7 +1290,7 @@ mod tests {
     -> Result<()> {
         let batch_size = 1024;
         let num_groups = 4 * batch_size;
-        let memory_limit = 100 * 1024;
+        let memory_limit = 56 * 1024;
         let (mut stream, input, runtime) =
             partial_stream_under_memory_limit(memory_limit, batch_size, num_groups)?;
 
@@ -1362,7 +1362,7 @@ mod tests {
         let batch_size = 1024;
         let num_slices = 4;
         let num_groups = num_slices * batch_size;
-        let memory_limit = 100 * 1024;
+        let memory_limit = 56 * 1024;
         let (mut stream, input, runtime) =
             partial_stream_under_memory_limit(memory_limit, batch_size, num_groups)?;
 

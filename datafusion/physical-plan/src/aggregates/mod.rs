@@ -5812,9 +5812,11 @@ mod tests {
             (0..num_groups).map(f64::from).collect(),
             num_input_batches,
         )?;
-        // Fits only the initial table, so every input batch triggers an early emit.
+        // Fits the initial table and a materialized state batch (so slicing
+        // can proceed), while still smaller than a full 256-group active table
+        // so every input batch triggers an early emit.
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(initial_reservation(&partial_reduce)?, 1.0)
+            .with_memory_limit(initial_reservation(&partial_reduce)?.max(3500), 1.0)
             .build_arc()?;
         // A batch size smaller than the number of flushed groups also covers
         // splitting one flush across several output batches.
@@ -5936,9 +5938,11 @@ mod tests {
             "expected the Null group column to force the GroupValuesRows fallback"
         );
 
-        // Fits only the initial table, so every input batch triggers an early emit.
+        // Fits the initial table and a materialized state batch (so slicing
+        // can proceed), while still smaller than a full 256-group active table
+        // so every input batch triggers an early emit.
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(initial_reservation(&partial_reduce)?, 1.0)
+            .with_memory_limit(initial_reservation(&partial_reduce)?.max(3500), 1.0)
             .build_arc()?;
         let batch_size = 2;
         let task_ctx = Arc::new(

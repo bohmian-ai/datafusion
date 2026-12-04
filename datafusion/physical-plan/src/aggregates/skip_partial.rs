@@ -6,6 +6,20 @@ use arrow::record_batch::RecordBatch;
 
 use crate::metrics;
 
+/// Minimum rows probed before the fast high-cardinality bypass can trip
+/// ahead of `probe_rows_threshold`.
+///
+/// On high-cardinality `GROUP BY` queries (where >75% of rows are distinct),
+/// probing 100,000 rows builds a large partial hash table only to discard it.
+/// Checking once at >=4,096 rows catches near-unique inputs immediately while
+/// leaving low/medium-cardinality partial aggregation untouched.
+const ADAPTIVE_FAST_BYPASS_MIN_ROWS: usize = 4_096;
+
+/// Distinct-group ratio above which the 4,096-row fast bypass triggers
+/// immediately (when `probe_ratio_threshold < 1.0` and skipping is not
+/// disabled via `probe_rows_threshold == usize::MAX`).
+const ADAPTIVE_FAST_BYPASS_RATIO: f64 = 0.75;
+
 /// Group count above which partial-aggregation hash tables spill out of L2
 /// cache and adaptive cost-based skip thresholds engage.
 const ADAPTIVE_L2_GROUPS_THRESHOLD: usize = 65_536;
@@ -128,6 +142,29 @@ impl SkipAggregationProbe {
         let prev_groups = self.num_groups;
         self.input_rows += input_rows;
         self.num_groups = num_groups;
+
+        // Fast 4,096-row adaptive cardinality bypass: when the first
+        // 4,096..probe_rows_threshold rows already exhibit very high
+        // distinctness and skipping is enabled, trip into skip mode
+        // immediately rather than hashing up to `probe_rows_threshold`.
+        if self.input_rows >= ADAPTIVE_FAST_BYPASS_MIN_ROWS
+            && self.input_rows < self.probe_rows_threshold
+            && self.probe_rows_threshold < usize::MAX
+            && self.probe_ratio_threshold < 1.0
+        {
+            let cumulative_ratio = self.num_groups as f64 / self.input_rows as f64;
+            let fast_threshold = if self.probe_ratio_threshold > 0.8 {
+                self.probe_ratio_threshold
+            } else {
+                ADAPTIVE_FAST_BYPASS_RATIO
+            };
+            if cumulative_ratio > fast_threshold {
+                self.should_skip = true;
+                self.is_locked = true;
+                return;
+            }
+        }
+
         if self.input_rows >= self.probe_rows_threshold {
             let cumulative_ratio = self.num_groups as f64 / self.input_rows as f64;
             let effective_threshold = self.effective_ratio_threshold(self.num_groups);
@@ -411,5 +448,44 @@ mod tests {
             !strong_probe.should_skip(),
             "strong reduction (5.5% ratio) should remain in partial aggregation"
         );
+    }
+
+    #[test]
+    fn test_fast_4096_row_adaptive_bypass_high_cardinality() {
+        // Default thresholds: 100,000 rows, 0.8 ratio.
+        let mut probe = SkipAggregationProbe::new(100_000, 0.8, metrics::Count::new());
+
+        // Below 4,096 rows, even 100% distinct should not trip early.
+        probe.update_state(2_048, 2_048);
+        assert!(!probe.should_skip());
+
+        // Crossing 4,096 rows with > 0.75 distinct ratio trips immediately.
+        probe.update_state(2_048, 3_600);
+        assert!(
+            probe.should_skip(),
+            "high-cardinality input (>75% distinct at 4,096 rows) should trip fast bypass"
+        );
+    }
+
+    #[test]
+    fn test_fast_4096_row_adaptive_bypass_preserves_low_and_medium_cardinality() {
+        // Low/medium cardinality (<= 75% distinct) must NOT trip fast bypass.
+        let mut probe = SkipAggregationProbe::new(100_000, 0.8, metrics::Count::new());
+        probe.update_state(4_096, 3_072); // exactly 0.75
+        assert!(!probe.should_skip());
+
+        probe.update_state(4_096, 4_000); // 4,000 / 8,192 = 0.488
+        assert!(!probe.should_skip());
+
+        // Disabled via ratio >= 1.0 or rows == usize::MAX must never skip.
+        let mut disabled_ratio =
+            SkipAggregationProbe::new(100_000, 1.0, metrics::Count::new());
+        disabled_ratio.update_state(8_192, 8_192);
+        assert!(!disabled_ratio.should_skip());
+
+        let mut disabled_rows =
+            SkipAggregationProbe::new(usize::MAX, 0.8, metrics::Count::new());
+        disabled_rows.update_state(8_192, 8_192);
+        assert!(!disabled_rows.should_skip());
     }
 }

@@ -162,7 +162,11 @@ async fn collect_with_held_memory(
         TaskContext::default()
             .with_session_config(
                 SessionConfig::new()
-                    .set_bool("datafusion.execution.enable_migration_aggregate", true),
+                    .set_bool("datafusion.execution.enable_migration_aggregate", true)
+                    .set(
+                        "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+                        &datafusion_common::ScalarValue::Float64(Some(1.0)),
+                    ),
             )
             .with_runtime(
                 RuntimeEnvBuilder::new()
