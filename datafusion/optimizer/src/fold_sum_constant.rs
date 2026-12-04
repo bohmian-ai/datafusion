@@ -27,8 +27,9 @@ use crate::{OptimizerConfig, OptimizerRule};
 /// - `SUM(col - c)` -> `SUM(col) - c * COUNT(col)`
 ///
 /// Only applies when the rewrite is overflow-safe and preserves exact NULL and
-/// type semantics (signed integers with `|c| <= i32::MAX`, unsigned integers
-/// for `+` only with `c <= u32::MAX`, and finite `Float64` constants).
+/// type semantics: exact 64-bit integer arithmetic (`Int64` with
+/// `|c| <= i32::MAX`, `UInt64` for `+` only with `c <= u32::MAX`), non-volatile
+/// `FILTER` predicates, and aggregates without `GROUPING SETS`.
 #[derive(Default, Debug)]
 pub struct FoldSumConstant {}
 
@@ -42,7 +43,6 @@ impl FoldSumConstant {
 enum SafeOffset {
     Signed(i64),
     Unsigned(u64),
-    Float64(f64),
 }
 
 impl SafeOffset {
@@ -50,7 +50,6 @@ impl SafeOffset {
         match self {
             Self::Signed(v) => v == 0,
             Self::Unsigned(v) => v == 0,
-            Self::Float64(v) => v == 0.0,
         }
     }
 }
@@ -62,13 +61,17 @@ struct FoldableSum {
     filter: Option<Box<Expr>>,
 }
 
-/// Unwraps a bare column or a lossless widening cast of a bare column whose
-/// `SUM` return type matches the target type.
+/// Unwraps a native 64-bit integer column or a lossless widening cast to
+/// `Int64`/`UInt64` of a narrower integer column.
+///
+/// Narrow bare columns (e.g. `Int32` in `col + 1i32`) are intentionally
+/// rejected because their binary arithmetic wraps/overflows in the narrow
+/// width rather than the 64-bit `SUM` accumulator domain.
 fn unwrap_widened_column(expr: &Expr, input_schema: &DFSchema) -> Option<(Column, DataType)> {
     match expr {
         Expr::Column(col) => {
             let dt = expr.get_type(input_schema).ok()?;
-            Some((col.clone(), dt))
+            matches!(dt, DataType::Int64 | DataType::UInt64).then_some((col.clone(), dt))
         }
         Expr::Cast(Cast { expr: inner, field }) => {
             let Expr::Column(col) = inner.as_ref() else {
@@ -84,7 +87,7 @@ fn unwrap_widened_column(expr: &Expr, input_schema: &DFSchema) -> Option<(Column
                 ) | (
                     DataType::UInt8 | DataType::UInt16 | DataType::UInt32,
                     DataType::UInt64,
-                ) | (DataType::Float32, DataType::Float64)
+                )
             );
             lossless.then_some((col.clone(), src_dt))
         }
@@ -135,17 +138,6 @@ fn extract_safe_offset(
             }
             Some(SafeOffset::Unsigned(v))
         }
-        DataType::Float64 => {
-            let v: f64 = match scalar {
-                ScalarValue::Float64(Some(x)) => *x,
-                ScalarValue::Float32(Some(x)) => f64::from(*x),
-                _ => return None,
-            };
-            if !v.is_finite() {
-                return None;
-            }
-            Some(SafeOffset::Float64(v))
-        }
         _ => None,
     }
 }
@@ -177,6 +169,7 @@ fn match_foldable_sum(
         || !order_by.is_empty()
         || null_treatment.is_some()
         || args.len() != 1
+        || filter.as_ref().is_some_and(|f| f.is_volatile())
     {
         return None;
     }
@@ -185,6 +178,17 @@ fn match_foldable_sum(
         return None;
     };
     if !matches!(op, Operator::Plus | Operator::Minus) {
+        return None;
+    }
+
+    // The binary arithmetic expression itself must evaluate in the exact 64-bit
+    // integer accumulator domain (`Int64` or `UInt64`). Narrower integer
+    // arithmetic (e.g. `Int32 + Int32`) can overflow/wrap differently from
+    // `Int64`, and floating-point arithmetic is not distributive.
+    let binary_dt = args[0].get_type(input_schema).ok()?;
+    if !matches!(binary_dt, DataType::Int64 | DataType::UInt64)
+        || &binary_dt != output_type
+    {
         return None;
     }
 
@@ -208,7 +212,6 @@ fn match_foldable_sum(
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             DataType::UInt64
         }
-        DataType::Float32 | DataType::Float64 => DataType::Float64,
         _ => return None,
     };
     if &expected_sum_dt != output_type {
@@ -272,7 +275,12 @@ impl OptimizerRule for FoldSumConstant {
             return Ok(Transformed::no(plan));
         };
 
-        if !has_candidate_sum_binary(&aggregate.aggr_expr) {
+        if aggregate
+            .group_expr
+            .iter()
+            .any(|e| matches!(e, Expr::GroupingSet(_)))
+            || !has_candidate_sum_binary(&aggregate.aggr_expr)
+        {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
 
@@ -386,13 +394,6 @@ impl OptimizerRule for FoldSumConstant {
                                     * Expr::Cast(Cast::new(
                                         Box::new(count_col),
                                         DataType::UInt64,
-                                    ))
-                            }
-                            SafeOffset::Float64(c) => {
-                                lit(c)
-                                    * Expr::Cast(Cast::new(
-                                        Box::new(count_col),
-                                        DataType::Float64,
                                     ))
                             }
                         };
@@ -639,17 +640,139 @@ mod tests {
     }
 
     #[test]
-    fn test_fold_float64_finite_constant() -> Result<()> {
+    fn test_skip_narrow_int32_overflow_boundary_and_rewrite_64bit() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("i32_col", DataType::Int32, true),
+            Field::new("i16_col", DataType::Int16, true),
+            Field::new("i64_col", DataType::Int64, true),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+
+        // Narrow Int32 + Int32 (including i32::MIN / i32::MAX boundaries) must
+        // NOT be rewritten because narrow intermediate overflow differs from Int64.
+        let narrow_plan = scan
+            .clone()
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    sum(col("i32_col") + lit(1i32)),
+                    sum(col("i32_col") - lit(1i32)),
+                    sum(col("i32_col") + lit(i32::MAX)),
+                    sum(col("i32_col") - lit(i32::MIN)),
+                ],
+            )?
+            .build()?;
+        let optimized_narrow = apply_rule(narrow_plan.clone())?;
+        assert_eq!(format!("{optimized_narrow}"), format!("{narrow_plan}"));
+
+        // Native Int64 + c and widened CAST(Int16 AS Int64) + c ARE rewritten.
+        let wide_plan = scan
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    sum(col("i64_col") + lit(1i64)),
+                    sum(
+                        Expr::Cast(Cast::new(Box::new(col("i16_col")), DataType::Int64))
+                            + lit(1i64),
+                    ),
+                ],
+            )?
+            .build()?;
+        let orig_schema = Arc::clone(wide_plan.schema());
+        let optimized_wide = apply_rule(wide_plan)?;
+        assert_eq!(optimized_wide.schema().as_ref(), orig_schema.as_ref());
+        assert!(matches!(optimized_wide, LogicalPlan::Projection(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_float64_due_to_non_distributivity() -> Result<()> {
         let schema = Schema::new(vec![Field::new("f", DataType::Float64, true)]);
         let scan = table_scan(Some("t"), &schema, None)?;
         let plan = scan
-            .aggregate(Vec::<Expr>::new(), vec![sum(col("f") + lit(2.5f64))])?
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![sum(col("f") - lit(1.0f64)), sum(col("f") + lit(2.5f64))],
+            )?
+            .build()?;
+
+        let optimized = apply_rule(plan.clone())?;
+        assert_eq!(format!("{optimized}"), format!("{plan}"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_volatile_filter() -> Result<()> {
+        use datafusion_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+        };
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct VolatileBoolUdf {
+            signature: Signature,
+        }
+
+        impl ScalarUDFImpl for VolatileBoolUdf {
+            fn name(&self) -> &str {
+                "volatile_bool"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+            fn invoke_with_args(
+                &self,
+                _args: ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+            }
+        }
+
+        let volatile_udf = ScalarUDF::from(VolatileBoolUdf {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        });
+        let schema = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+
+        let volatile_sum = Expr::AggregateFunction(AggregateFunction::new_udf(
+            sum_udaf(),
+            vec![col("x") + lit(1i64)],
+            false,
+            Some(Box::new(volatile_udf.call(vec![]))),
+            vec![],
+            None,
+        ));
+        let plan = scan.aggregate(Vec::<Expr>::new(), vec![volatile_sum])?.build()?;
+
+        let optimized = apply_rule(plan.clone())?;
+        assert_eq!(format!("{optimized}"), format!("{plan}"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_grouping_sets() -> Result<()> {
+        use datafusion_expr::GroupingSet;
+
+        let schema = Schema::new(vec![
+            Field::new("g1", DataType::Int32, true),
+            Field::new("g2", DataType::Int32, true),
+            Field::new("x", DataType::Int64, true),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+        let grouping_set = Expr::GroupingSet(GroupingSet::GroupingSets(vec![
+            vec![col("g1")],
+            vec![col("g2")],
+        ]));
+        let plan = scan
+            .aggregate(vec![grouping_set], vec![sum(col("x") + lit(1i64))])?
             .build()?;
 
         let orig_schema = Arc::clone(plan.schema());
-        let optimized = apply_rule(plan)?;
+        let optimized = apply_rule(plan.clone())?;
         assert_eq!(optimized.schema().as_ref(), orig_schema.as_ref());
-        assert!(matches!(optimized, LogicalPlan::Projection(_)));
+        assert_eq!(format!("{optimized}"), format!("{plan}"));
         Ok(())
     }
 }

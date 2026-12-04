@@ -385,11 +385,25 @@ impl PrefixDelimExtractor {
 
         let suffix = match suffix_bytes {
             [] => SuffixMode::EndOfString,
-            [d, b'.', b'*'] if delims == DelimSet::One(*d) => {
+            [d, b'.', b'*']
+                if is_plain_ascii_literal(*d) && delims == DelimSet::One(*d) =>
+            {
+                SuffixMode::RequiredDelimDotStar
+            }
+            [b'\\', esc, b'.', b'*']
+                if parse_escaped_literal(*esc)
+                    .is_some_and(|d| delims == DelimSet::One(d)) =>
+            {
                 SuffixMode::RequiredDelimDotStar
             }
             [b'(', b'?', b':', d, b'.', b'*', b')', b'?']
-                if delims == DelimSet::One(*d) =>
+                if is_plain_ascii_literal(*d) && delims == DelimSet::One(*d) =>
+            {
+                SuffixMode::OptionalDelimDotStar
+            }
+            [b'(', b'?', b':', b'\\', esc, b'.', b'*', b')', b'?']
+                if parse_escaped_literal(*esc)
+                    .is_some_and(|d| delims == DelimSet::One(d)) =>
             {
                 SuffixMode::OptionalDelimDotStar
             }
@@ -2178,5 +2192,88 @@ mod tests {
         assert_eq!(out_view.value(4), "short.io");
         // Zero-copy: outlined results reference the exact input buffer.
         assert_eq!(out_view.data_buffers()[0].as_ptr(), input_buf_ptr);
+    }
+
+    #[test]
+    fn test_prefix_delim_extractor_rejects_unescaped_suffix_metacharacters_and_malformed() {
+        // Unescaped regex metacharacters in the suffix must NOT be treated as
+        // literal delimiters; they must fall back to `Regex::new` and match it
+        // identically on all inputs.
+        let metachar_patterns = [
+            r"^p([^.]+)..*$",
+            r"^p([^.]+)(?:..*)?$",
+            r"^p([^?]+)?.*$",
+            r"^p([^+]+)+.*$",
+            r"^p([^*]+)*.*$",
+        ];
+        let corpus = [
+            "pabc",
+            "pabc.def",
+            "pabcXdef",
+            "pa",
+            "p.",
+            "pabc?def",
+            "pabc+def",
+            "pabc*def",
+            "pabc\ndef",
+            "other",
+        ];
+
+        for pattern in metachar_patterns {
+            assert!(
+                PrefixDelimExtractor::try_new(pattern, "${1}").is_none(),
+                "unescaped metacharacter suffix in {pattern:?} must not use PrefixDelimExtractor"
+            );
+            let re = Regex::new(pattern).unwrap();
+            let input = StringViewArray::from(
+                corpus.iter().copied().map(Some).collect::<Vec<_>>(),
+            );
+            let out = regexp_replace_static_pattern_replace::<i32>(&[
+                Arc::new(input),
+                Arc::new(StringArray::from(vec![pattern])),
+                Arc::new(StringArray::from(vec![r"\1"])),
+            ])
+            .unwrap();
+            let out_view = out.as_string_view();
+            for (i, &val) in corpus.iter().enumerate() {
+                let expected = re.replacen(val, 1, "${1}");
+                assert_eq!(
+                    out_view.value(i),
+                    expected.as_ref(),
+                    "differential mismatch for pattern={pattern:?} input={val:?}"
+                );
+            }
+        }
+
+        // Escaped metacharacter suffixes ARE exact literal delimiters and must
+        // match `Regex::new` identically.
+        for pattern in [r"^p([^.]+)\..*$", r"^p([^.]+)(?:\..*)?$"] {
+            let extractor = PrefixDelimExtractor::try_new(pattern, "${1}")
+                .unwrap_or_else(|| panic!("expected PrefixDelimExtractor for {pattern}"));
+            let re = Regex::new(pattern).unwrap();
+            for &val in &corpus {
+                let expected = re.replacen(val, 1, "${1}");
+                assert_eq!(
+                    extractor.extract(val),
+                    expected.as_ref(),
+                    "escaped suffix mismatch for pattern={pattern:?} input={val:?}"
+                );
+            }
+        }
+
+        // Malformed patterns with unclosed `(` in suffix must NOT be accepted by
+        // `PrefixDelimExtractor` and must return a regex compilation error just
+        // like `Regex::new`.
+        for malformed in [r"^p([^(]+)(.*$", r"^p([^(]+)(?:(.*)?$"] {
+            assert!(Regex::new(malformed).is_err());
+            assert!(
+                PrefixDelimExtractor::try_new(malformed, "${1}").is_none(),
+                "malformed pattern {malformed:?} must not match PrefixDelimExtractor"
+            );
+            assert!(
+                OptimizedRegex::try_new(1, malformed, "${1}").is_err(),
+                "malformed pattern {malformed:?} must return an error"
+            );
+        }
     }
 }

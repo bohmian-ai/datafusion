@@ -432,8 +432,9 @@ where
                         .expect("Direct mode only active for SUPPORTS_DIRECT_INDEX types");
                     if let Some(b) = *base {
                         let offset = key_i128 - b;
-                        if offset >= 0 && (offset as usize) < slots.len() {
-                            // SAFETY: `offset` is non-negative and `< slots.len()`.
+                        if offset >= 0 && offset < slots.len() as i128 {
+                            // SAFETY: `offset` is non-negative and `< slots.len() as i128`,
+                            // so `offset as usize` cannot truncate or go out of bounds.
                             let slot = unsafe { slots.get_unchecked_mut(offset as usize) };
                             let g = if *slot != DIRECT_INDEX_EMPTY {
                                 *slot as usize
@@ -483,8 +484,9 @@ where
                             );
                             if let Some(b) = *base {
                                 let offset = key_i128 - b;
-                                if offset >= 0 && (offset as usize) < slots.len() {
-                                    // SAFETY: `offset` is non-negative and `< slots.len()`.
+                                if offset >= 0 && offset < slots.len() as i128 {
+                                    // SAFETY: `offset` is non-negative and `< slots.len() as i128`,
+                                    // so `offset as usize` cannot truncate or go out of bounds.
                                     let slot = unsafe {
                                         slots.get_unchecked_mut(offset as usize)
                                     };
@@ -620,8 +622,9 @@ where
                         );
                         if let Some(b) = *base {
                             let offset = key_i128 - b;
-                            if offset >= 0 && (offset as usize) < slots.len() {
-                                // SAFETY: `offset` is non-negative and `< slots.len()`.
+                            if offset >= 0 && offset < slots.len() as i128 {
+                                // SAFETY: `offset` is non-negative and `< slots.len() as i128`,
+                                // so `offset as usize` cannot truncate or go out of bounds.
                                 let slot =
                                     unsafe { slots.get_unchecked_mut(offset as usize) };
                                 let g = if *slot != DIRECT_INDEX_EMPTY {
@@ -1302,6 +1305,49 @@ mod tests {
         assert!(skipped2);
         assert_eq!(groups, vec![0, 2, usize::MAX]);
         assert!(matches!(gv.map, PrimitiveGroupMap::Hash(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn direct_index_offset_2_pow_32_does_not_alias_zero() -> Result<()> {
+        const TWO_POW_32: i64 = 4_294_967_296;
+
+        // Non-null `intern` path
+        let mut gv = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        let mut groups = Vec::new();
+        let arr: ArrayRef = Arc::new(Int64Array::from(vec![0, TWO_POW_32, 0, TWO_POW_32]));
+        gv.intern(&[arr], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 0, 1]);
+        assert!(matches!(gv.map, PrimitiveGroupMap::Hash(_)));
+
+        // Nullable `intern` path
+        let mut gv_null = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        let arr_null: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(0),
+            None,
+            Some(TWO_POW_32),
+            Some(0),
+            Some(TWO_POW_32),
+        ]));
+        gv_null.intern(&[arr_null], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 2, 0, 2]);
+        assert!(matches!(gv_null.map, PrimitiveGroupMap::Hash(_)));
+
+        // `intern_limited` path: when max_groups == 1, 2^32 must be skipped
+        // (not aliased to slot 0); when max_groups == 2, it gets a distinct group.
+        let mut gv_lim = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        let arr_lim: ArrayRef =
+            Arc::new(Int64Array::from(vec![Some(0), Some(TWO_POW_32)]));
+        let skipped = gv_lim.intern_limited(&[Arc::clone(&arr_lim)], &mut groups, 1)?;
+        assert!(skipped);
+        assert_eq!(groups, vec![0, usize::MAX]);
+        assert!(matches!(gv_lim.map, PrimitiveGroupMap::Direct { .. }));
+
+        let skipped2 = gv_lim.intern_limited(&[arr_lim], &mut groups, 2)?;
+        assert!(!skipped2);
+        assert_eq!(groups, vec![0, 1]);
+        assert!(matches!(gv_lim.map, PrimitiveGroupMap::Hash(_)));
 
         Ok(())
     }
