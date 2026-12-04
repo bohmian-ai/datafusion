@@ -248,7 +248,7 @@ pub fn new_group_values(
     }
 
     if GroupValuesTwoPrimitive::supports_schema(schema.as_ref()) {
-        return Ok(Box::new(GroupValuesTwoPrimitive::new(schema)));
+        return Ok(Box::new(GroupValuesTwoPrimitive::new(&schema)));
     }
 
     if multi_group_by::supported_schema(schema.as_ref()) {

@@ -553,15 +553,14 @@ impl Accumulator for Int32SumAccumulator {
         if arr.is_empty() {
             return Ok(());
         }
+        let mut batch_sum = 0_i64;
         if arr.null_count() == 0 {
-            let mut batch_sum = 0_i64;
             for &v in arr.values() {
                 batch_sum = batch_sum.wrapping_add(i64::from(v));
             }
             let acc = self.sum.get_or_insert(0);
             *acc = acc.wrapping_add(batch_sum);
         } else {
-            let mut batch_sum = 0_i64;
             let mut any = false;
             for v in arr.iter().flatten() {
                 batch_sum = batch_sum.wrapping_add(i64::from(v));

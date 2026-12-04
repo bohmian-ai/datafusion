@@ -191,6 +191,191 @@ fn append_outlined_value(
     view
 }
 
+/// Non-zero 32-bit hash tag derived from `sub_hash` (`0` marks an empty slot in
+/// [`RadixBucket`]).
+#[inline]
+fn bucket_tag(sub_hash: u64) -> u32 {
+    let h = sub_hash as u32;
+    if h == 0 { 1 } else { h }
+}
+
+/// Compact open-addressed slot stored in a [`RadixBucket`].
+///
+/// For `V = usize` (grouped aggregation), each slot is 16 bytes (4 slots per
+/// 64-byte cache line), half the size of `hashbrown::HashTable<Entry<usize>>`.
+/// For `V = ()` (`ArrowBytesViewSet`), each slot is 8 bytes.
+#[derive(Clone, Copy)]
+struct BucketSlot<V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    /// Non-zero 32-bit mixed hash tag (`0` denotes an empty slot).
+    tag: u32,
+    /// Index into `ArrowBytesViewMap::views` for this entry's `u128` view.
+    view_idx: u32,
+    /// Caller payload.
+    payload: V,
+}
+
+/// Power-of-two linear-probing hash table used for each of the 256 radix
+/// buckets in [`BytesViewTable::TwoLevel`].
+///
+/// Unlike `hashbrown::HashTable`, the backing slot slice and bitmask are owned
+/// directly so [`Self::prefetch`] issues a real DRAM cache-line prefetch for
+/// the exact target slot address rather than the L1-resident bucket descriptor.
+struct RadixBucket<V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    slots: Vec<BucketSlot<V>>,
+    mask: usize,
+    len: usize,
+    grow_at: usize,
+}
+
+impl<V> RadixBucket<V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    /// Minimum power-of-two slot count for an allocated bucket.
+    const MIN_SLOTS: usize = 16;
+
+    /// Creates a bucket pre-sized for at least `min_entries` entries at <= 62.5%
+    /// load factor.
+    fn with_capacity(min_entries: usize) -> Self {
+        let needed_slots = min_entries
+            .saturating_mul(8)
+            .div_ceil(5)
+            .max(Self::MIN_SLOTS)
+            .next_power_of_two();
+        let empty = BucketSlot {
+            tag: 0,
+            view_idx: 0,
+            payload: V::default(),
+        };
+        Self {
+            slots: vec![empty; needed_slots],
+            mask: needed_slots - 1,
+            len: 0,
+            grow_at: (needed_slots * 5) / 8,
+        }
+    }
+
+    /// Returns the number of slot entries currently allocated.
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the heap allocation size in bytes.
+    #[inline]
+    fn allocation_size(&self) -> usize {
+        self.slots.capacity() * size_of::<BucketSlot<V>>()
+    }
+
+    /// Prefetches the exact DRAM cache line containing the initial probe slot
+    /// for `sub_hash`.
+    #[inline]
+    fn prefetch(&self, sub_hash: u64) {
+        let tag = bucket_tag(sub_hash);
+        let idx = (tag as usize) & self.mask;
+        // SAFETY: `self.slots` is always non-empty (`>= MIN_SLOTS`) and
+        // `idx <= self.mask == self.slots.len() - 1`.
+        prefetch_read(unsafe { self.slots.as_ptr().add(idx) });
+    }
+
+    /// Probes for `tag` and `eq(view_idx)`, returning `Ok(payload)` on hit or
+    /// `Err(empty_slot_idx)` on miss.
+    #[inline]
+    fn probe(&self, tag: u32, mut eq: impl FnMut(u32) -> bool) -> Result<V, usize> {
+        let mut idx = (tag as usize) & self.mask;
+        loop {
+            // SAFETY: `idx <= self.mask < self.slots.len()`, and the invariant
+            // `self.len < self.grow_at < self.slots.len()` guarantees an empty
+            // slot (`tag == 0`) is always reachable.
+            let slot = unsafe { *self.slots.get_unchecked(idx) };
+            if slot.tag == 0 {
+                return Err(idx);
+            }
+            if slot.tag == tag && eq(slot.view_idx) {
+                return Ok(slot.payload);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    /// Inserts a new entry directly at `empty_idx` (returned by [`Self::probe`])
+    /// and doubles the slot array if the load factor reaches 62.5%.
+    #[inline]
+    fn insert_at(&mut self, empty_idx: usize, tag: u32, view_idx: u32, payload: V) {
+        debug_assert_ne!(tag, 0);
+        debug_assert_eq!(self.slots[empty_idx].tag, 0);
+        // SAFETY: `empty_idx` was returned by `probe` and is `< self.slots.len()`.
+        unsafe {
+            *self.slots.get_unchecked_mut(empty_idx) = BucketSlot {
+                tag,
+                view_idx,
+                payload,
+            };
+        }
+        self.len += 1;
+        if self.len >= self.grow_at {
+            self.grow();
+        }
+    }
+
+    /// Inserts a known-unique entry (used during promotion from single-level
+    /// mode) without running key equality checks.
+    #[inline]
+    fn insert_unique(&mut self, tag: u32, view_idx: u32, payload: V) {
+        debug_assert_ne!(tag, 0);
+        let mut idx = (tag as usize) & self.mask;
+        loop {
+            // SAFETY: `idx <= self.mask < self.slots.len()`.
+            let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+            if slot.tag == 0 {
+                *slot = BucketSlot {
+                    tag,
+                    view_idx,
+                    payload,
+                };
+                break;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        self.len += 1;
+        if self.len >= self.grow_at {
+            self.grow();
+        }
+    }
+
+    /// Doubles the slot array and re-distributes occupied slots using their
+    /// stored 32-bit `tag` without rehashing any string bytes.
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(Self::MIN_SLOTS);
+        let new_mask = new_cap - 1;
+        let empty = BucketSlot {
+            tag: 0,
+            view_idx: 0,
+            payload: V::default(),
+        };
+        let mut new_slots = vec![empty; new_cap];
+        for slot in &self.slots {
+            if slot.tag != 0 {
+                let mut idx = (slot.tag as usize) & new_mask;
+                while new_slots[idx].tag != 0 {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_slots[idx] = *slot;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.grow_at = (new_cap * 5) / 8;
+    }
+}
+
 /// Result of a single-probe lookup into [`BytesViewTable`].
 enum BytesViewEntry<'a, V>
 where
@@ -203,13 +388,15 @@ where
     VacantSingle {
         vacant: hashbrown::hash_table::VacantEntry<'a, Entry<V>>,
     },
-    /// No matching entry was found in two-level mode with spare capacity;
-    /// holds the vacant slot and a mutable reference to the aggregate count.
+    /// No matching entry was found in two-level mode; holds the exact empty
+    /// slot index inside `bucket` for direct insertion without re-probing.
     VacantTwoLevel {
-        vacant: hashbrown::hash_table::VacantEntry<'a, Entry<V>>,
+        bucket: &'a mut RadixBucket<V>,
+        slot_idx: usize,
+        tag: u32,
         len: &'a mut usize,
     },
-    /// No matching entry was found, and the target table was at its exact
+    /// No matching entry was found, and the single-level table was at its exact
     /// capacity boundary (so `find` was used to avoid growing on a hit).
     MissNeedsGrow,
 }
@@ -233,8 +420,13 @@ where
                 vacant.insert(entry);
                 true
             }
-            Self::VacantTwoLevel { vacant, len } => {
-                vacant.insert(entry);
+            Self::VacantTwoLevel {
+                bucket,
+                slot_idx,
+                tag,
+                len,
+            } => {
+                bucket.insert_at(slot_idx, tag, entry.view_idx, entry.payload);
                 *len += 1;
                 false
             }
@@ -251,17 +443,18 @@ where
 /// Low-cardinality workloads stay on a single [`hashbrown::hash_table::HashTable`]
 /// with zero extra indirection. Once the entry count reaches
 /// [`TWO_LEVEL_THRESHOLD`], entries are partitioned into [`NUM_BUCKETS`]
-/// independent sub-tables by the top 8 bits of their hash, keeping per-bucket
-/// tables cache-resident and avoiding large contiguous rehash spikes.
+/// compact linear-probing [`RadixBucket`] sub-tables by the top 8 bits of their
+/// hash, cutting hash-table footprint in half and enabling real DRAM slot
+/// prefetching during batch probing.
 enum BytesViewTable<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
 {
     /// Single flat hash table used below [`TWO_LEVEL_THRESHOLD`].
     Single(hashbrown::hash_table::HashTable<Entry<V>>),
-    /// 256 radix-partitioned sub-tables indexed by the top 8 bits of `Entry::hash`.
+    /// 256 compact radix-partitioned sub-tables indexed by the top 8 bits of `hash`.
     TwoLevel {
-        buckets: Box<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]>,
+        buckets: Box<[RadixBucket<V>; NUM_BUCKETS]>,
         len: usize,
     },
 }
@@ -296,7 +489,7 @@ where
         match self {
             Self::Single(table) => table.capacity(),
             Self::TwoLevel { buckets, .. } => {
-                buckets.iter().map(hashbrown::hash_table::HashTable::capacity).sum()
+                buckets.iter().map(RadixBucket::capacity).sum()
             }
         }
     }
@@ -312,37 +505,37 @@ where
         match self {
             Self::Single(table) => table.allocation_size(),
             Self::TwoLevel { buckets, .. } => {
-                size_of::<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]>()
-                    + buckets.iter().map(|b| b.allocation_size()).sum::<usize>()
+                size_of::<[RadixBucket<V>; NUM_BUCKETS]>()
+                    + buckets.iter().map(RadixBucket::allocation_size).sum::<usize>()
             }
         }
     }
 
-    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
+    /// Prefetches the exact DRAM slot cache line for `hash` when in two-level mode.
     #[inline]
     fn prefetch(&self, hash: u64) {
         if let Self::TwoLevel { buckets, .. } = self {
-            let bucket_ptr = &buckets[two_level_bucket(hash)] as *const _;
-            prefetch_read(bucket_ptr);
+            buckets[two_level_bucket(hash)].prefetch(two_level_sub_hash(hash));
         }
     }
 
-    /// Probes the table once for `hash` and `eq`, returning either the existing
-    /// payload or a vacant handle that inserts directly without re-probing.
+    /// Probes the table once for `hash`, returning either the existing payload
+    /// or a vacant handle that inserts directly without re-probing.
     ///
-    /// When the target table is at its exact capacity boundary (`len == capacity`),
-    /// falls back to `find` so that hits on existing keys (or capped lookups)
-    /// never trigger a spurious hash-table resize.
+    /// `eq_single` checks equality against an [`Entry`] in single-level mode;
+    /// `eq_two_level` checks equality against a `view_idx` into
+    /// `ArrowBytesViewMap::views` in two-level mode.
     #[inline]
     fn entry(
         &mut self,
         hash: u64,
-        eq: impl FnMut(&Entry<V>) -> bool,
+        eq_single: impl FnMut(&Entry<V>) -> bool,
+        eq_two_level: impl FnMut(u32) -> bool,
     ) -> BytesViewEntry<'_, V> {
         match self {
             Self::Single(table) => {
                 if table.len() < table.capacity() {
-                    match table.entry(hash, eq, |h| h.hash) {
+                    match table.entry(hash, eq_single, |h| h.hash) {
                         hashbrown::hash_table::Entry::Occupied(occ) => {
                             BytesViewEntry::Occupied(occ.get().payload)
                         }
@@ -350,7 +543,7 @@ where
                             BytesViewEntry::VacantSingle { vacant }
                         }
                     }
-                } else if let Some(found) = table.find(hash, eq) {
+                } else if let Some(found) = table.find(hash, eq_single) {
                     BytesViewEntry::Occupied(found.payload)
                 } else {
                     BytesViewEntry::MissNeedsGrow
@@ -358,20 +551,16 @@ where
             }
             Self::TwoLevel { buckets, len } => {
                 let sub_hash = two_level_sub_hash(hash);
+                let tag = bucket_tag(sub_hash);
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                if bucket.len() < bucket.capacity() {
-                    match bucket.entry(sub_hash, eq, |h| two_level_sub_hash(h.hash)) {
-                        hashbrown::hash_table::Entry::Occupied(occ) => {
-                            BytesViewEntry::Occupied(occ.get().payload)
-                        }
-                        hashbrown::hash_table::Entry::Vacant(vacant) => {
-                            BytesViewEntry::VacantTwoLevel { vacant, len }
-                        }
-                    }
-                } else if let Some(found) = bucket.find(sub_hash, eq) {
-                    BytesViewEntry::Occupied(found.payload)
-                } else {
-                    BytesViewEntry::MissNeedsGrow
+                match bucket.probe(tag, eq_two_level) {
+                    Ok(payload) => BytesViewEntry::Occupied(payload),
+                    Err(slot_idx) => BytesViewEntry::VacantTwoLevel {
+                        bucket,
+                        slot_idx,
+                        tag,
+                        len,
+                    },
                 }
             }
         }
@@ -390,10 +579,9 @@ where
                 }
             }
             Self::TwoLevel { buckets, len } => {
+                let tag = bucket_tag(two_level_sub_hash(hash));
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                bucket.insert_unique(two_level_sub_hash(hash), entry, |h| {
-                    two_level_sub_hash(h.hash)
-                });
+                bucket.insert_unique(tag, entry.view_idx, entry.payload);
                 *len += 1;
             }
         }
@@ -410,7 +598,8 @@ where
         }
     }
 
-    /// Migrates all entries from the single flat table into 256 radix buckets.
+    /// Migrates all entries from the single flat table into 256 compact
+    /// [`RadixBucket`]s.
     #[cold]
     fn promote_to_two_level(&mut self) {
         let old = std::mem::replace(
@@ -423,25 +612,21 @@ where
         };
 
         let len = table.len();
-        let per_bucket_cap = (len / NUM_BUCKETS).max(16);
+        let per_bucket_cap = (len / NUM_BUCKETS).max(RadixBucket::<V>::MIN_SLOTS);
         let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
         for _ in 0..NUM_BUCKETS {
-            buckets_vec.push(hashbrown::hash_table::HashTable::with_capacity(
-                per_bucket_cap,
-            ));
+            buckets_vec.push(RadixBucket::with_capacity(per_bucket_cap));
         }
-        let mut buckets: Box<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]> =
-            buckets_vec
-                .into_boxed_slice()
-                .try_into()
-                .ok()
-                .expect("NUM_BUCKETS tables constructed");
+        let mut buckets: Box<[RadixBucket<V>; NUM_BUCKETS]> = buckets_vec
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("NUM_BUCKETS buckets constructed");
 
         for entry in table.drain() {
             let bucket = &mut buckets[two_level_bucket(entry.hash)];
-            bucket.insert_unique(two_level_sub_hash(entry.hash), entry, |h| {
-                two_level_sub_hash(h.hash)
-            });
+            let tag = bucket_tag(two_level_sub_hash(entry.hash));
+            bucket.insert_unique(tag, entry.view_idx, entry.payload);
         }
 
         *self = Self::TwoLevel { buckets, len };
@@ -716,26 +901,23 @@ where
             let entry = {
                 let completed = &self.completed;
                 let in_progress = &self.in_progress;
+                let stored_views = &self.views;
 
-                self.map.entry(hash, |header| {
-                    if header.hash != hash {
-                        return false;
-                    }
-
-                    // Fast path: inline strings can be compared directly
+                let views_match = |stored_view: u128| -> bool {
+                    // Fast path: inline strings can be compared directly.
                     if len <= 12 {
-                        return header.view == view_u128;
+                        return stored_view == view_u128;
                     }
 
                     // For outlined strings: compare both length (bits 0..32) and
                     // 4-byte prefix (bits 32..64) in one 64-bit comparison before
                     // touching out-of-line memory.
-                    if (header.view as u64) != (view_u128 as u64) {
+                    if (stored_view as u64) != (view_u128 as u64) {
                         return false;
                     }
 
-                    // Length and prefix matched - compare full bytes
-                    let byte_view = ByteView::from(header.view);
+                    // Length and prefix matched - compare full bytes.
+                    let byte_view = ByteView::from(stored_view);
                     let stored_len = byte_view.length as usize;
                     let buffer_index = byte_view.buffer_index as usize;
                     let offset = byte_view.offset as usize;
@@ -747,7 +929,18 @@ where
                     };
                     let input_value: &[u8] = values.value(i).as_ref();
                     stored_value == input_value
-                })
+                };
+
+                self.map.entry(
+                    hash,
+                    |header| header.hash == hash && views_match(header.view),
+                    |view_idx| {
+                        // SAFETY: `view_idx` was recorded when pushing onto `self.views`.
+                        let stored_view =
+                            unsafe { *stored_views.get_unchecked(view_idx as usize) };
+                        views_match(stored_view)
+                    },
+                )
             };
 
             let maybe_payload = match entry {
@@ -756,6 +949,8 @@ where
                     if max_entries.is_some_and(|limit| self.views.len() >= limit) {
                         None
                     } else {
+                        let view_idx = u32::try_from(self.views.len())
+                            .expect("ArrowBytesViewMap distinct views fit in u32");
                         // No existing value; append view and insert directly into the vacant slot.
                         let (new_view, payload) = if len <= 12 {
                             // Inline path: bytes are already packed in view_u128.
@@ -782,6 +977,7 @@ where
                         let new_header = Entry {
                             view: new_view,
                             hash,
+                            view_idx,
                             payload,
                         };
 
@@ -971,6 +1167,9 @@ where
     view: u128,
 
     hash: u64,
+
+    /// Index into `ArrowBytesViewMap::views` for this entry's `u128` view.
+    view_idx: u32,
 
     /// value stored by the entry
     payload: V,
@@ -1524,5 +1723,26 @@ mod tests {
         assert!(!map.map.is_two_level());
         assert!(map.is_empty());
         assert_eq!(map.size(), 0);
+    }
+
+    #[test]
+    fn test_radix_bucket_compact_slot_size_and_prefetch_bounds() {
+        assert_eq!(size_of::<BucketSlot<usize>>(), 16);
+        assert_eq!(size_of::<BucketSlot<()>>(), 8);
+
+        let mut bucket = RadixBucket::<usize>::with_capacity(16);
+        for i in 0..200usize {
+            let sub_hash = two_level_sub_hash(i as u64);
+            bucket.prefetch(sub_hash);
+            let tag = bucket_tag(sub_hash);
+            let slot_idx = bucket.probe(tag, |v| v == i as u32).unwrap_err();
+            bucket.insert_at(slot_idx, tag, i as u32, i * 3);
+        }
+        for i in 0..200usize {
+            let sub_hash = two_level_sub_hash(i as u64);
+            bucket.prefetch(sub_hash);
+            let tag = bucket_tag(sub_hash);
+            assert_eq!(bucket.probe(tag, |v| v == i as u32), Ok(i * 3));
+        }
     }
 }

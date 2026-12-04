@@ -93,11 +93,217 @@ fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
+/// Sentinel [`GroupIndexView`] marking an empty slot in [`ColumnRadixBucket`].
+///
+/// Neither an inlined group index nor a non-inlined collision-list offset can
+/// ever reach `u64::MAX` (`VALUE_MASK = (1 << 63) - 1`).
+const EMPTY_COLUMN_VIEW: GroupIndexView = GroupIndexView(u64::MAX);
+
+/// Compact 16-byte linear-probing radix bucket backing [`ColumnHashTable::TwoLevel`].
+///
+/// Owns its power-of-two slot array directly so [`Self::prefetch`] prefetches
+/// the exact target slot cache line in DRAM.
+struct ColumnRadixBucket {
+    slots: Vec<(u64, GroupIndexView)>,
+    mask: usize,
+    len: usize,
+    grow_at: usize,
+}
+
+impl ColumnRadixBucket {
+    const MIN_SLOTS: usize = 16;
+
+    /// Creates a bucket pre-sized for `min_entries` at <= 62.5% load factor.
+    fn with_capacity(min_entries: usize) -> Self {
+        let needed_slots = min_entries
+            .saturating_mul(8)
+            .div_ceil(5)
+            .max(Self::MIN_SLOTS)
+            .next_power_of_two();
+        Self {
+            slots: vec![(0, EMPTY_COLUMN_VIEW); needed_slots],
+            mask: needed_slots - 1,
+            len: 0,
+            grow_at: (needed_slots * 5) / 8,
+        }
+    }
+
+    #[inline]
+    fn allocation_size(&self) -> usize {
+        self.slots.capacity() * size_of::<(u64, GroupIndexView)>()
+    }
+
+    #[inline]
+    fn prefetch(&self, sub_hash: u64) {
+        let idx = (sub_hash as usize) & self.mask;
+        // SAFETY: `self.slots` is always non-empty (`>= MIN_SLOTS`) and
+        // `idx <= self.mask < self.slots.len()`.
+        prefetch_read(unsafe { self.slots.as_ptr().add(idx) });
+    }
+
+    #[inline]
+    fn find(
+        &self,
+        sub_hash: u64,
+        mut eq: impl FnMut(&(u64, GroupIndexView)) -> bool,
+    ) -> Option<&(u64, GroupIndexView)> {
+        let mut idx = (sub_hash as usize) & self.mask;
+        loop {
+            // SAFETY: `idx <= self.mask < self.slots.len()`, and `self.len < self.grow_at < self.slots.len()`
+            // guarantees an empty slot is always reachable.
+            let slot = unsafe { self.slots.get_unchecked(idx) };
+            if slot.1 == EMPTY_COLUMN_VIEW {
+                return None;
+            }
+            if eq(slot) {
+                return Some(slot);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn find_mut(
+        &mut self,
+        sub_hash: u64,
+        mut eq: impl FnMut(&(u64, GroupIndexView)) -> bool,
+    ) -> Option<&mut (u64, GroupIndexView)> {
+        let mut idx = (sub_hash as usize) & self.mask;
+        loop {
+            let is_empty = unsafe { self.slots.get_unchecked(idx).1 == EMPTY_COLUMN_VIEW };
+            if is_empty {
+                return None;
+            }
+            if eq(unsafe { self.slots.get_unchecked(idx) }) {
+                return Some(unsafe { self.slots.get_unchecked_mut(idx) });
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    /// Probes for `target_hash`; returns `Some(existing_view)` on hit or
+    /// inserts `(target_hash, new_view)` directly into the empty slot on miss.
+    #[inline]
+    fn find_or_insert(
+        &mut self,
+        target_hash: u64,
+        sub_hash: u64,
+        new_view: GroupIndexView,
+        map_size: &mut usize,
+    ) -> Option<GroupIndexView> {
+        let mut idx = (sub_hash as usize) & self.mask;
+        loop {
+            // SAFETY: `idx <= self.mask < self.slots.len()`.
+            let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+            if slot.1 == EMPTY_COLUMN_VIEW {
+                *slot = (target_hash, new_view);
+                self.len += 1;
+                if self.len >= self.grow_at {
+                    let old_alloc = self.allocation_size();
+                    self.grow();
+                    let new_alloc = self.allocation_size();
+                    if new_alloc > old_alloc {
+                        *map_size += new_alloc - old_alloc;
+                    }
+                }
+                return None;
+            }
+            if slot.0 == target_hash {
+                return Some(slot.1);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    /// Inserts a known-unique entry without equality checks.
+    #[inline]
+    fn insert_unique(&mut self, sub_hash: u64, entry: (u64, GroupIndexView)) {
+        let mut idx = (sub_hash as usize) & self.mask;
+        loop {
+            let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+            if slot.1 == EMPTY_COLUMN_VIEW {
+                *slot = entry;
+                break;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        self.len += 1;
+        if self.len >= self.grow_at {
+            self.grow();
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(Self::MIN_SLOTS);
+        self.rehash_to(new_cap);
+    }
+
+    fn rehash_to(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap >= Self::MIN_SLOTS);
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![(0, EMPTY_COLUMN_VIEW); new_cap];
+        for &slot in &self.slots {
+            if slot.1 != EMPTY_COLUMN_VIEW {
+                let mut idx = (two_level_sub_hash(slot.0) as usize) & new_mask;
+                while new_slots[idx].1 != EMPTY_COLUMN_VIEW {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_slots[idx] = slot;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.grow_at = (new_cap * 5) / 8;
+    }
+
+    /// Retains entries matching `f` and rebuilds a tombstone-free slot array.
+    fn retain(&mut self, mut f: impl FnMut(&mut (u64, GroupIndexView)) -> bool) {
+        let mut kept = Vec::with_capacity(self.len);
+        for mut slot in self.slots.iter().copied() {
+            if slot.1 != EMPTY_COLUMN_VIEW && f(&mut slot) {
+                kept.push(slot);
+            }
+        }
+        let target_cap = kept
+            .len()
+            .saturating_mul(8)
+            .div_ceil(5)
+            .max(Self::MIN_SLOTS)
+            .next_power_of_two();
+        let new_mask = target_cap - 1;
+        let mut new_slots = vec![(0, EMPTY_COLUMN_VIEW); target_cap];
+        for slot in &kept {
+            let mut idx = (two_level_sub_hash(slot.0) as usize) & new_mask;
+            while new_slots[idx].1 != EMPTY_COLUMN_VIEW {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = *slot;
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.len = kept.len();
+        self.grow_at = (target_cap * 5) / 8;
+    }
+
+    fn shrink_to_fit(&mut self) {
+        let target_cap = self
+            .len
+            .saturating_mul(8)
+            .div_ceil(5)
+            .max(Self::MIN_SLOTS)
+            .next_power_of_two();
+        if target_cap < self.slots.len() {
+            self.rehash_to(target_cap);
+        }
+    }
+}
+
 /// Adaptive single-level / two-level hash table backing [`GroupValuesColumn`].
 enum ColumnHashTable {
     Single(HashTable<(u64, GroupIndexView)>),
     TwoLevel {
-        buckets: Box<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>,
+        buckets: Box<[ColumnRadixBucket; NUM_BUCKETS]>,
         len: usize,
     },
 }
@@ -142,8 +348,11 @@ impl ColumnHashTable {
         match self {
             Self::Single(table) => table.allocation_size(),
             Self::TwoLevel { buckets, .. } => {
-                size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>()
-                    + buckets.iter().map(|b| b.allocation_size()).sum::<usize>()
+                size_of::<[ColumnRadixBucket; NUM_BUCKETS]>()
+                    + buckets
+                        .iter()
+                        .map(ColumnRadixBucket::allocation_size)
+                        .sum::<usize>()
             }
         }
     }
@@ -178,12 +387,12 @@ impl ColumnHashTable {
         }
     }
 
-    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
+    /// Prefetches the exact DRAM slot cache line for `hash` when in two-level
+    /// mode.
     #[inline]
     fn prefetch(&self, hash: u64) {
         if let Self::TwoLevel { buckets, .. } = self {
-            let bucket_ptr = &buckets[two_level_bucket(hash)] as *const _;
-            prefetch_read(bucket_ptr);
+            buckets[two_level_bucket(hash)].prefetch(two_level_sub_hash(hash));
         }
     }
 
@@ -232,37 +441,12 @@ impl ColumnHashTable {
             Self::TwoLevel { buckets, len } => {
                 let sub_hash = two_level_sub_hash(target_hash);
                 let bucket = &mut buckets[two_level_bucket(target_hash)];
-                if bucket.len() < bucket.capacity() {
-                    match bucket.entry(
-                        sub_hash,
-                        |(exist_hash, _)| *exist_hash == target_hash,
-                        |(h, _)| two_level_sub_hash(*h),
-                    ) {
-                        hashbrown::hash_table::Entry::Occupied(occ) => Some(occ.get().1),
-                        hashbrown::hash_table::Entry::Vacant(vac) => {
-                            vac.insert((target_hash, new_view));
-                            *len += 1;
-                            None
-                        }
-                    }
-                } else if let Some(&(_, view)) =
-                    bucket.find(sub_hash, |(exist_hash, _)| *exist_hash == target_hash)
-                {
-                    Some(view)
-                } else {
-                    let old_alloc = bucket.allocation_size();
-                    bucket.insert_unique(
-                        sub_hash,
-                        (target_hash, new_view),
-                        |(h, _)| two_level_sub_hash(*h),
-                    );
-                    let new_alloc = bucket.allocation_size();
-                    if new_alloc > old_alloc {
-                        *map_size += new_alloc - old_alloc;
-                    }
+                let found =
+                    bucket.find_or_insert(target_hash, sub_hash, new_view, map_size);
+                if found.is_none() {
                     *len += 1;
-                    None
                 }
+                found
             }
         };
         if should_promote {
@@ -296,9 +480,7 @@ impl ColumnHashTable {
             Self::TwoLevel { buckets, len } => {
                 let bucket = &mut buckets[two_level_bucket(hash)];
                 let old_alloc = bucket.allocation_size();
-                bucket.insert_unique(two_level_sub_hash(hash), entry, |(h, _)| {
-                    two_level_sub_hash(*h)
-                });
+                bucket.insert_unique(two_level_sub_hash(hash), entry);
                 let new_alloc = bucket.allocation_size();
                 if new_alloc > old_alloc {
                     *map_size += new_alloc - old_alloc;
@@ -308,9 +490,8 @@ impl ColumnHashTable {
         }
     }
 
-    /// Migrates all entries from the single flat table into 256 radix buckets
-    /// and recomputes `map_size` to include the boxed bucket array and every
-    /// bucket's exact `allocation_size()`.
+    /// Migrates all entries from the single flat table into 256 compact
+    /// [`ColumnRadixBucket`]s and recomputes `map_size`.
     #[cold]
     fn promote_to_two_level(&mut self, map_size: &mut usize) {
         let old = mem::replace(self, Self::Single(HashTable::new()));
@@ -320,27 +501,27 @@ impl ColumnHashTable {
         };
 
         let len = table.len();
-        let per_bucket_cap = (len / NUM_BUCKETS).max(16);
+        let per_bucket_cap = (len / NUM_BUCKETS).max(ColumnRadixBucket::MIN_SLOTS);
         let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
         for _ in 0..NUM_BUCKETS {
-            buckets_vec.push(HashTable::with_capacity(per_bucket_cap));
+            buckets_vec.push(ColumnRadixBucket::with_capacity(per_bucket_cap));
         }
-        let mut buckets: Box<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]> =
-            buckets_vec
-                .into_boxed_slice()
-                .try_into()
-                .ok()
-                .expect("NUM_BUCKETS tables constructed");
+        let mut buckets: Box<[ColumnRadixBucket; NUM_BUCKETS]> = buckets_vec
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("NUM_BUCKETS buckets constructed");
 
         for entry in table.drain() {
             let bucket = &mut buckets[two_level_bucket(entry.0)];
-            bucket.insert_unique(two_level_sub_hash(entry.0), entry, |(h, _)| {
-                two_level_sub_hash(*h)
-            });
+            bucket.insert_unique(two_level_sub_hash(entry.0), entry);
         }
 
-        *map_size = size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>()
-            + buckets.iter().map(|b| b.allocation_size()).sum::<usize>();
+        *map_size = size_of::<[ColumnRadixBucket; NUM_BUCKETS]>()
+            + buckets
+                .iter()
+                .map(ColumnRadixBucket::allocation_size)
+                .sum::<usize>();
         *self = Self::TwoLevel { buckets, len };
     }
 
@@ -353,7 +534,7 @@ impl ColumnHashTable {
                 let mut kept = 0usize;
                 for bucket in buckets.iter_mut() {
                     bucket.retain(&mut f);
-                    kept += bucket.len();
+                    kept += bucket.len;
                 }
                 *len = kept;
             }
@@ -369,9 +550,9 @@ impl ColumnHashTable {
                 *map_size = table.allocation_size();
             }
             Self::TwoLevel { buckets, .. } => {
-                let mut total = size_of::<[HashTable<(u64, GroupIndexView)>; NUM_BUCKETS]>();
+                let mut total = size_of::<[ColumnRadixBucket; NUM_BUCKETS]>();
                 for bucket in buckets.iter_mut() {
-                    bucket.shrink_to_fit(|(hash, _)| two_level_sub_hash(*hash));
+                    bucket.shrink_to_fit();
                     total += bucket.allocation_size();
                 }
                 *map_size = total;
@@ -1428,7 +1609,9 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
 
         let n_rows = cols[0].len();
         groups.clear();
-        groups.reserve(n_rows);
+        groups
+            .try_reserve(n_rows)
+            .map_err(|e| datafusion_common::DataFusionError::ResourcesExhausted(e.to_string()))?;
 
         let batch_hashes = &mut self.hashes_buffer;
         batch_hashes.clear();

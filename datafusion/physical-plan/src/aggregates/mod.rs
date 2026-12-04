@@ -148,6 +148,10 @@ use crate::aggregates::{
     hash_stream::{FinalHashAggregateStream, PartialHashAggregateStream},
     partial_reduce_stream::PartialReduceHashAggregateStream,
     single_stream::SingleHashAggregateStream,
+    two_level_merge::{
+        TwoLevelFinalHashAggregateStream, TwoLevelMergeHub,
+        can_use_two_level_bucket_merge,
+    },
 };
 use crate::execution_plan::{
     CardinalityEffect, EmissionType, plan_contains_expression_id,
@@ -216,6 +220,7 @@ mod single_stream;
 mod skip_partial;
 mod spill;
 mod topk;
+mod two_level_merge;
 
 /// Hard-coded seed for aggregations to ensure hash values differ from `RepartitionExec`, avoiding collisions.
 const AGGREGATION_HASH_SEED: datafusion_common::hash_utils::RandomState =
@@ -668,6 +673,8 @@ enum StreamType {
     /// Final stage of the hash aggregation
     /// Input output scheme: partial state -> final result
     FinalHash(FinalHashAggregateStream),
+    /// Local two-level parallel bucket-merge final hash aggregation.
+    TwoLevelFinalHash(TwoLevelFinalHashAggregateStream),
     /// Single stage of the hash aggregation
     /// Input output scheme: initial input -> final result
     SingleHash(SingleHashAggregateStream),
@@ -698,6 +705,7 @@ impl From<StreamType> for SendableRecordBatchStream {
             StreamType::PartialHash(stream) => stream.into_stream(),
             StreamType::PartialReduceHash(stream) => stream.into_stream(),
             StreamType::FinalHash(stream) => stream.into_stream(),
+            StreamType::TwoLevelFinalHash(stream) => stream.into_stream(),
             StreamType::SingleHash(stream) => stream.into_stream(),
             StreamType::ClusteredPartialAggregate(stream) => stream.into_stream(),
             StreamType::ClusteredFinalAggregate(stream) => stream.into_stream(),
@@ -903,6 +911,10 @@ pub struct AggregateExec {
     /// it remains `Some(..)` to enable dynamic filtering during aggregate execution;
     /// otherwise, it is cleared to `None`.
     dynamic_filter: Option<Arc<AggrDynFilter>>,
+    /// Lazily initialized coordinator for local two-level parallel bucket-merge
+    /// when `FinalPartitioned` sits directly above `RepartitionExec(Hash)` over
+    /// `AggregateExec(Partial)`.
+    two_level_hub: Arc<Mutex<Option<Arc<TwoLevelMergeHub>>>>,
 }
 
 impl AggregateExec {
@@ -1089,6 +1101,7 @@ impl AggregateExec {
             group_clustering_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
+            two_level_hub: Arc::new(Mutex::new(None)),
         };
 
         exec.init_dynamic_filter();
@@ -1430,9 +1443,18 @@ impl AggregateExec {
                 );
             }
             (Final | FinalPartitioned, GroupClusteringMode::None) => {
-                StreamType::FinalHash(FinalHashAggregateStream::new(
-                    self, context, partition,
-                )?)
+                if let Some((repart, partial_agg)) = can_use_two_level_bucket_merge(self)
+                {
+                    StreamType::TwoLevelFinalHash(
+                        TwoLevelFinalHashAggregateStream::new(
+                            self, repart, partial_agg, context, partition,
+                        )?,
+                    )
+                } else {
+                    StreamType::FinalHash(FinalHashAggregateStream::new(
+                        self, context, partition,
+                    )?)
+                }
             }
             (
                 Final | FinalPartitioned,
@@ -2195,6 +2217,7 @@ impl ExecutionPlan for AggregateExec {
             ChildrenPropertiesMode::Keep => Ok(Arc::new(Self {
                 input: children.swap_remove(0),
                 metrics: ExecutionPlanMetricsSet::new(),
+                two_level_hub: Arc::new(Mutex::new(None)),
                 ..Self::clone(&*self)
             })),
             ChildrenPropertiesMode::Recompute => {

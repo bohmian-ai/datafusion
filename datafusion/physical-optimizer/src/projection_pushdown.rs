@@ -18,9 +18,14 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{JoinSide, JoinType, Result, internal_datafusion_err};
+use datafusion_physical_expr::ScalarFunctionExpr;
+use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::aggregates::{
+    AggregateExec, AggregateMode, PhysicalGroupBy,
+};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion_physical_plan::projection::{
@@ -51,13 +56,22 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let alias_generator = AliasGenerator::new();
         let plan = plan
-            .transform_up(|plan| match plan.downcast_ref::<NestedLoopJoinExec>() {
-                None => Ok(Transformed::no(plan)),
-                Some(hash_join) => try_push_down_join_filter(
-                    Arc::clone(&plan),
-                    hash_join,
-                    &alias_generator,
-                ),
+            .transform_up(|plan| {
+                if let Some(hash_join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+                    try_push_down_join_filter(
+                        Arc::clone(&plan),
+                        hash_join,
+                        &alias_generator,
+                    )
+                } else if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
+                    try_push_down_aggregate_scalar_args(
+                        Arc::clone(&plan),
+                        agg,
+                        &alias_generator,
+                    )
+                } else {
+                    Ok(Transformed::no(plan))
+                }
             })
             .map(|t| t.data)?;
 
@@ -71,6 +85,297 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Returns `true` if `expr` is a pure single-column string-length scalar call
+/// (`octet_length`, `character_length`, `char_length`, or `length`) that a
+/// columnar data source (such as Vortex) can evaluate directly from compressed
+/// length metadata without decompressing string bytes.
+fn is_pushable_agg_scalar_arg(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let Some(func) = expr.downcast_ref::<ScalarFunctionExpr>() else {
+        return false;
+    };
+    if !matches!(
+        func.fun().name(),
+        "octet_length" | "character_length" | "char_length" | "length"
+    ) {
+        return false;
+    }
+    if func.args().len() != 1 || is_volatile(expr) {
+        return false;
+    }
+    func.args()[0].downcast_ref::<Column>().is_some()
+}
+
+/// Counts [`ProjectionExec`] nodes in `plan`.
+fn count_projections(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    let mut count = 0usize;
+    let _ = plan.apply(|node| {
+        if node.downcast_ref::<ProjectionExec>().is_some() {
+            count += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    count
+}
+
+/// Collects all referenced input column indices in `expr`, skipping any
+/// subexpression matching [`is_pushable_agg_scalar_arg`] when `skip_extracted`
+/// is `true`.
+fn collect_referenced_columns(
+    expr: &Arc<dyn PhysicalExpr>,
+    skip_extracted: bool,
+    cols: &mut HashSet<usize>,
+) -> Result<()> {
+    expr.apply(|node| {
+        if skip_extracted && is_pushable_agg_scalar_arg(node) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let Some(col) = node.downcast_ref::<Column>() {
+            cols.insert(col.index());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+/// Rewrites `expr` by replacing [`is_pushable_agg_scalar_arg`] subexpressions
+/// with their projected columns (when `replace_extracted` is `true`) and
+/// remapping all other [`Column`] indices through `old_to_new`.
+fn rewrite_agg_expr(
+    expr: Arc<dyn PhysicalExpr>,
+    replace_extracted: bool,
+    extracted_cols: &[(Arc<dyn PhysicalExpr>, Column)],
+    old_to_new: &std::collections::HashMap<usize, Column>,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    expr.transform_down(|node| {
+        if replace_extracted
+            && is_pushable_agg_scalar_arg(&node)
+            && let Some((_, new_col)) = extracted_cols.iter().find(|(e, _)| e == &node)
+        {
+            return Ok(Transformed::new(
+                Arc::new(new_col.clone()) as Arc<dyn PhysicalExpr>,
+                true,
+                TreeNodeRecursion::Jump,
+            ));
+        }
+        if let Some(col) = node.downcast_ref::<Column>() {
+            let new_col = old_to_new.get(&col.index()).ok_or_else(|| {
+                internal_datafusion_err!(
+                    "Aggregate projection pushdown missing column mapping for index {}",
+                    col.index()
+                )
+            })?;
+            return Ok(Transformed::yes(
+                Arc::new(new_col.clone()) as Arc<dyn PhysicalExpr>
+            ));
+        }
+        Ok(Transformed::no(node))
+    })
+    .data()
+}
+
+/// Extracts pushable single-column length scalar expressions (`octet_length`,
+/// `character_length`, `char_length`, `length`) from a raw-input
+/// [`AggregateExec`] into a [`ProjectionExec`] below it, committing the rewrite
+/// only when the underlying source absorbs the projection (avoiding extra
+/// operators on sources that do not support expression pushdown).
+///
+/// # Errors
+///
+/// Returns an error if constructing the candidate projection or rewritten
+/// [`AggregateExec`] fails.
+fn try_push_down_aggregate_scalar_args(
+    original_plan: Arc<dyn ExecutionPlan>,
+    agg: &AggregateExec,
+    alias_generator: &AliasGenerator,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    // Only raw-input aggregate modes evaluate scalar arguments directly.
+    if !matches!(
+        agg.mode(),
+        AggregateMode::Partial
+            | AggregateMode::Single
+            | AggregateMode::SinglePartitioned
+    ) || !agg.group_expr().is_single()
+        || agg.limit_options().is_some()
+        || agg.aggr_expr().iter().any(|a| !a.order_bys().is_empty())
+    {
+        return Ok(Transformed::no(original_plan));
+    }
+
+    // Step 1: Collect unique pushable length scalar subexpressions from
+    // aggregate arguments.
+    let mut extracted_exprs: Vec<(Arc<dyn PhysicalExpr>, usize, String)> = Vec::new();
+    for aggr in agg.aggr_expr() {
+        for arg in aggr.expressions() {
+            arg.apply(|node| {
+                if is_pushable_agg_scalar_arg(node) {
+                    if !extracted_exprs.iter().any(|(e, _, _)| e == node) {
+                        let func = node
+                            .downcast_ref::<ScalarFunctionExpr>()
+                            .expect("checked by is_pushable_agg_scalar_arg");
+                        let src_col = func.args()[0]
+                            .downcast_ref::<Column>()
+                            .expect("checked by is_pushable_agg_scalar_arg")
+                            .index();
+                        let alias = alias_generator.next("__agg_pushdown");
+                        extracted_exprs.push((Arc::clone(node), src_col, alias));
+                    }
+                    return Ok(TreeNodeRecursion::Jump);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+    }
+
+    if extracted_exprs.is_empty() {
+        return Ok(Transformed::no(original_plan));
+    }
+
+    // Step 2: Determine which raw input columns are still referenced directly
+    // outside the extracted length calls.
+    let mut kept_col_set: HashSet<usize> = HashSet::new();
+    for (group_expr, _) in agg.group_expr().expr() {
+        collect_referenced_columns(group_expr, false, &mut kept_col_set)?;
+    }
+    for filter in agg.filter_expr().iter().flatten() {
+        collect_referenced_columns(filter, false, &mut kept_col_set)?;
+    }
+    for aggr in agg.aggr_expr() {
+        for arg in aggr.expressions() {
+            collect_referenced_columns(&arg, true, &mut kept_col_set)?;
+        }
+    }
+
+    // Only rewrite if at least one extracted expression allows dropping its
+    // underlying raw string column from the scan projection.
+    if extracted_exprs
+        .iter()
+        .all(|(_, src_col, _)| kept_col_set.contains(src_col))
+    {
+        return Ok(Transformed::no(original_plan));
+    }
+
+    let input_schema = agg.input().schema();
+    let mut kept_cols: Vec<usize> = kept_col_set.into_iter().collect();
+    kept_cols.sort_unstable();
+
+    // Step 3: Build the candidate ProjectionExec below the aggregate.
+    let mut proj_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
+        Vec::with_capacity(kept_cols.len() + extracted_exprs.len());
+    let mut old_to_new: std::collections::HashMap<usize, Column> =
+        std::collections::HashMap::with_capacity(kept_cols.len());
+
+    for old_idx in kept_cols {
+        let field = input_schema.field(old_idx);
+        let new_idx = proj_exprs.len();
+        proj_exprs.push((
+            Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>,
+            field.name().clone(),
+        ));
+        old_to_new.insert(old_idx, Column::new(field.name(), new_idx));
+    }
+
+    let mut extracted_cols: Vec<(Arc<dyn PhysicalExpr>, Column)> =
+        Vec::with_capacity(extracted_exprs.len());
+    for (expr, _, alias) in extracted_exprs {
+        let new_idx = proj_exprs.len();
+        proj_exprs.push((Arc::clone(&expr), alias.clone()));
+        extracted_cols.push((expr, Column::new(&alias, new_idx)));
+    }
+
+    let before_projs = count_projections(agg.input());
+    let candidate_proj: Arc<dyn ExecutionPlan> =
+        Arc::new(ProjectionExec::try_new(proj_exprs, Arc::clone(agg.input()))?);
+    let pushed = candidate_proj
+        .transform_down(remove_unnecessary_projections)?
+        .data;
+    let after_projs = count_projections(&pushed);
+
+    // Commit only if the child source absorbed the projection so non-pushdown
+    // sources keep their exact original physical plan.
+    if after_projs > before_projs {
+        return Ok(Transformed::no(original_plan));
+    }
+
+    // Step 4: Rewrite group_by, filter_expr, and aggr_expr against the pushed
+    // input schema while preserving the exact output schema of `agg`.
+    let new_input_schema = pushed.schema();
+    let new_group_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = agg
+        .group_expr()
+        .expr()
+        .iter()
+        .map(|(expr, name)| {
+            Ok((
+                rewrite_agg_expr(
+                    Arc::clone(expr),
+                    false,
+                    &extracted_cols,
+                    &old_to_new,
+                )?,
+                name.clone(),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let new_group_by = PhysicalGroupBy::new_single(new_group_exprs);
+
+    let new_filter_exprs: Vec<Option<Arc<dyn PhysicalExpr>>> = agg
+        .filter_expr()
+        .iter()
+        .map(|opt| {
+            opt.as_ref()
+                .map(|expr| {
+                    rewrite_agg_expr(
+                        Arc::clone(expr),
+                        false,
+                        &extracted_cols,
+                        &old_to_new,
+                    )
+                })
+                .transpose()
+        })
+        .collect::<Result<_>>()?;
+
+    let new_aggr_exprs: Vec<_> = agg
+        .aggr_expr()
+        .iter()
+        .map(|aggr| {
+            let new_args: Vec<Arc<dyn PhysicalExpr>> = aggr
+                .expressions()
+                .into_iter()
+                .map(|arg| {
+                    rewrite_agg_expr(arg, true, &extracted_cols, &old_to_new)
+                })
+                .collect::<Result<_>>()?;
+            let mut builder =
+                AggregateExprBuilder::new(Arc::new(aggr.fun().clone()), new_args)
+                    .schema(Arc::clone(&new_input_schema))
+                    .alias(aggr.name())
+                    .with_ignore_nulls(aggr.ignore_nulls())
+                    .with_distinct(aggr.is_distinct())
+                    .with_reversed(aggr.is_reversed());
+            if let Some(human_display) = aggr.human_display() {
+                builder = builder.human_display(human_display.to_string());
+            }
+            Ok(Arc::new(builder.build()?))
+        })
+        .collect::<Result<_>>()?;
+
+    let new_agg = AggregateExec::try_new(
+        *agg.mode(),
+        new_group_by,
+        new_aggr_exprs,
+        new_filter_exprs,
+        pushed,
+        new_input_schema,
+    )?;
+
+    // Defensive check: preserve the exact output schema expected by parent nodes.
+    if new_agg.schema() != agg.schema() {
+        return Ok(Transformed::no(original_plan));
+    }
+
+    Ok(Transformed::yes(Arc::new(new_agg)))
 }
 
 /// Tries to push down parts of the filter.
@@ -801,5 +1106,297 @@ mod test {
             join_schema,
         )?;
         binary(lhs, Operator::Gt, rhs, join_schema)
+    }
+
+    /// Mock pushdown-capable source (modeling `VortexSource`) that absorbs
+    /// `ProjectionExec` directly into its schema.
+    #[derive(Debug)]
+    struct PushdownAcceptingSource {
+        properties: Arc<datafusion_physical_plan::PlanProperties>,
+        pushed_exprs: Vec<String>,
+    }
+
+    impl PushdownAcceptingSource {
+        fn new(schema: SchemaRef, pushed_exprs: Vec<String>) -> Self {
+            use datafusion_physical_expr::EquivalenceProperties;
+            use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+            use datafusion_physical_plan::{Partitioning, PlanProperties};
+
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+            Self {
+                properties,
+                pushed_exprs,
+            }
+        }
+    }
+
+    impl datafusion_physical_plan::DisplayAs for PushdownAcceptingSource {
+        fn fmt_as(
+            &self,
+            _t: datafusion_physical_plan::DisplayFormatType,
+            f: &mut std::fmt::Formatter,
+        ) -> std::fmt::Result {
+            write!(f, "PushdownAcceptingSource(exprs={:?})", self.pushed_exprs)
+        }
+    }
+
+    impl ExecutionPlan for PushdownAcceptingSource {
+        fn name(&self) -> &str {
+            "PushdownAcceptingSource"
+        }
+
+        fn properties(&self) -> &Arc<datafusion_physical_plan::PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<datafusion_execution::TaskContext>,
+        ) -> Result<datafusion_execution::SendableRecordBatchStream> {
+            unreachable!("plan-only test")
+        }
+
+        fn try_swapping_with_projection(
+            &self,
+            projection: &ProjectionExec,
+        ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+            let pushed_exprs = projection
+                .expr()
+                .iter()
+                .map(|pe| format!("{} AS {}", pe.expr, pe.alias))
+                .collect();
+            Ok(Some(Arc::new(Self::new(projection.schema(), pushed_exprs))))
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TestLengthUdf {
+        name: &'static str,
+        signature: datafusion_expr::Signature,
+    }
+
+    impl TestLengthUdf {
+        fn into_udf(name: &'static str) -> Arc<datafusion_expr::ScalarUDF> {
+            Arc::new(datafusion_expr::ScalarUDF::from(Self {
+                name,
+                signature: datafusion_expr::Signature::any(
+                    1,
+                    datafusion_expr::Volatility::Immutable,
+                ),
+            }))
+        }
+    }
+
+    impl datafusion_expr::ScalarUDFImpl for TestLengthUdf {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn signature(&self) -> &datafusion_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int32)
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion_expr::ScalarFunctionArgs,
+        ) -> Result<datafusion_expr::ColumnarValue> {
+            unreachable!("plan-only test")
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TestAggUdf {
+        name: &'static str,
+        signature: datafusion_expr::Signature,
+    }
+
+    impl TestAggUdf {
+        fn into_udf(name: &'static str) -> Arc<datafusion_expr::AggregateUDF> {
+            Arc::new(datafusion_expr::AggregateUDF::from(Self {
+                name,
+                signature: datafusion_expr::Signature::any(
+                    1,
+                    datafusion_expr::Volatility::Immutable,
+                ),
+            }))
+        }
+    }
+
+    impl datafusion_expr::AggregateUDFImpl for TestAggUdf {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn signature(&self) -> &datafusion_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn accumulator(
+            &self,
+            _acc_args: datafusion_expr::function::AccumulatorArgs,
+        ) -> Result<Box<dyn datafusion_expr::Accumulator>> {
+            unreachable!("plan-only test")
+        }
+    }
+
+    #[test]
+    fn pushes_octet_length_and_character_length_from_partial_aggregate_into_source()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8View, true),
+            Field::new("payload", DataType::Utf8View, true),
+            Field::new("grp", DataType::Int64, false),
+        ]));
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(PushdownAcceptingSource::new(Arc::clone(&schema), vec![]));
+
+        let cfg = Arc::new(ConfigOptions::default());
+        let octet_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            TestLengthUdf::into_udf("octet_length"),
+            vec![Arc::new(Column::new("url", 0))],
+            &schema,
+            Arc::clone(&cfg),
+        )?);
+        let char_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            TestLengthUdf::into_udf("character_length"),
+            vec![Arc::new(Column::new("payload", 1))],
+            &schema,
+            cfg,
+        )?);
+
+        let avg_octet = Arc::new(
+            AggregateExprBuilder::new(TestAggUdf::into_udf("avg"), vec![octet_expr])
+                .schema(Arc::clone(&schema))
+                .alias("avg_url_bytes")
+                .build()?,
+        );
+        let sum_char = Arc::new(
+            AggregateExprBuilder::new(TestAggUdf::into_udf("sum"), vec![char_expr])
+                .schema(Arc::clone(&schema))
+                .alias("sum_payload_chars")
+                .build()?,
+        );
+
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("grp", 2)) as Arc<dyn PhysicalExpr>,
+            "grp".to_string(),
+        )]);
+        let agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by,
+            vec![avg_octet, sum_char],
+            vec![None, None],
+            source,
+            Arc::clone(&schema),
+        )?);
+        let orig_schema = agg.schema();
+
+        let optimized = ProjectionPushdown::new()
+            .optimize(Arc::clone(&agg) as Arc<dyn ExecutionPlan>, &ConfigOptions::default())?;
+
+        // Output schema of the Partial aggregate must be unchanged.
+        assert_eq!(optimized.schema(), orig_schema);
+        // The ProjectionExec must be absorbed into `PushdownAcceptingSource`.
+        assert_eq!(count_projections(&optimized), 0);
+        let new_agg = optimized.downcast_ref::<AggregateExec>().unwrap();
+        let pushed_source = new_agg
+            .input()
+            .downcast_ref::<PushdownAcceptingSource>()
+            .expect("source absorbed aggregate scalar projection");
+        // Raw `url` and `payload` columns were dropped; only `grp` + pushed length
+        // expressions remain.
+        assert_eq!(pushed_source.schema().fields().len(), 3);
+        assert_eq!(pushed_source.schema().field(0).name(), "grp");
+        assert!(
+            pushed_source
+                .pushed_exprs
+                .iter()
+                .any(|s| s.contains("octet_length(url@0)"))
+        );
+        assert!(
+            pushed_source
+                .pushed_exprs
+                .iter()
+                .any(|s| s.contains("character_length(payload@1)"))
+        );
+        // Aggregate arguments are now plain Column references.
+        for aggr in new_agg.aggr_expr() {
+            assert!(aggr.expressions()[0].downcast_ref::<Column>().is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skips_aggregate_pushdown_when_source_does_not_absorb_projection() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "url",
+            DataType::Utf8View,
+            true,
+        )]));
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let octet_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            TestLengthUdf::into_udf("octet_length"),
+            vec![Arc::new(Column::new("url", 0))],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let avg_octet = Arc::new(
+            AggregateExprBuilder::new(TestAggUdf::into_udf("avg"), vec![octet_expr])
+                .schema(Arc::clone(&schema))
+                .alias("avg_url_bytes")
+                .build()?,
+        );
+        let agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![avg_octet],
+            vec![None],
+            empty,
+            schema,
+        )?);
+
+        let optimized =
+            ProjectionPushdown::new().optimize(Arc::clone(&agg), &ConfigOptions::default())?;
+        // EmptyExec does not absorb scalar projections, so the plan stays untouched.
+        assert_eq!(count_projections(&optimized), 0);
+        let new_agg = optimized.downcast_ref::<AggregateExec>().unwrap();
+        assert!(
+            new_agg.aggr_expr()[0].expressions()[0]
+                .downcast_ref::<ScalarFunctionExpr>()
+                .is_some()
+        );
+        Ok(())
     }
 }

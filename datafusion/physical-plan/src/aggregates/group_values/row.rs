@@ -211,7 +211,15 @@ impl GroupValues for GroupValuesRows {
             EmitTo::All => {
                 let output = self.row_converter.convert_rows(&group_values)?;
                 group_values.clear();
-                self.map.clear();
+                // Keep small tables warm for reuse, but drop large tables
+                // instead of memset-clearing megabytes of control bytes right
+                // before stream teardown or OOM recovery.
+                const LARGE_TABLE_DROP_THRESHOLD: usize = 65_536;
+                if self.map.capacity() >= LARGE_TABLE_DROP_THRESHOLD {
+                    let _ = std::mem::take(&mut self.map);
+                } else {
+                    self.map.clear();
+                }
                 output
             }
             EmitTo::First(n) => {

@@ -305,7 +305,7 @@ impl PrefixDelimExtractor {
         }
         let capture_start = body_bytes.len() - 8;
         let expected_tail = [b'(', b'[', b'^', delim, b']', b'+', b')', delim];
-        if &body_bytes[capture_start..] != &expected_tail {
+        if body_bytes[capture_start..] != expected_tail {
             return None;
         }
 
@@ -487,9 +487,28 @@ struct ShortRegex {
     locs: CaptureLocations,
 }
 
+/// Parses a replacement template of the exact form `${N}` (produced by
+/// [`regex_replace_posix_groups`] for `\0`, `\1`, `\2`, etc.) and returns
+/// capture group index `N`.
+fn parse_single_capture_group(replacement: &str) -> Option<usize> {
+    let inner = replacement.strip_prefix("${")?.strip_suffix('}')?;
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse::<usize>().ok()
+}
+
+/// Reusable capture-location state for single-capture-group (`${N}`)
+/// replacements when `limit == 1`.
+struct SingleCaptureGroup {
+    group_idx: usize,
+    locs: CaptureLocations,
+}
+
 /// Holds the normal compiled regex together with optional fast paths used for
-/// anchored prefix-delimiter extraction and `regexp_replace(str, '^...(capture)...*$', '\1')`,
-/// plus a reusable output scratch buffer to avoid per-row `String` allocations.
+/// anchored prefix-delimiter extraction, `regexp_replace(str, '^...(capture)...*$', '\1')`,
+/// and general single-capture-group (`\1`, `\2`, ...) zero-copy slicing, plus a
+/// reusable output scratch buffer to avoid per-row `String` allocations.
 struct OptimizedRegex {
     /// Full regex used for the normal replacement path and as a correctness fallback.
     re: Regex,
@@ -497,6 +516,9 @@ struct OptimizedRegex {
     prefix_delim: Option<PrefixDelimExtractor>,
     /// Precomputed state for the direct-extraction regex fast path, when applicable.
     short_re: Option<ShortRegex>,
+    /// Reusable capture locations for general `${N}` single-capture-group
+    /// replacements (`limit == 1`).
+    single_capture: Option<SingleCaptureGroup>,
     /// Reusable output buffer for general replacements across rows in a batch.
     scratch: String,
     /// Whether the replacement template contains `$` (capture expansion).
@@ -521,10 +543,23 @@ impl OptimizedRegex {
             None
         };
 
+        let single_capture =
+            if limit == 1 && prefix_delim.is_none() && short_re.is_none() {
+                parse_single_capture_group(replacement)
+                    .filter(|&idx| idx < re.captures_len())
+                    .map(|group_idx| SingleCaptureGroup {
+                        group_idx,
+                        locs: re.capture_locations(),
+                    })
+            } else {
+                None
+            };
+
         Self {
             re,
             prefix_delim,
             short_re,
+            single_capture,
             scratch: String::new(),
             has_dollar: replacement.contains('$'),
         }
@@ -638,6 +673,26 @@ impl OptimizedRegex {
                     ""
                 };
             }
+        }
+
+        if let Some(SingleCaptureGroup { group_idx, locs }) =
+            self.single_capture.as_mut()
+        {
+            if self.re.captures_read(locs, val).is_none() {
+                return val;
+            }
+            let (m_start, m_end) = locs.get(0).unwrap();
+            let cap_slice = locs.get(*group_idx).map_or("", |(s, e)| &val[s..e]);
+            if m_start == 0 && m_end == val.len() {
+                // Full-string match replaced by a single capture group: return
+                // the sub-slice directly so `StringViewArray` can slice zero-copy.
+                return cap_slice;
+            }
+            self.scratch.clear();
+            self.scratch.push_str(&val[..m_start]);
+            self.scratch.push_str(cap_slice);
+            self.scratch.push_str(&val[m_end..]);
+            return &self.scratch;
         }
 
         self.replacen_buffered(val, limit, replacement)
@@ -1043,7 +1098,7 @@ fn regexp_replace_string_view_zero_copy(
     let mut out_buffers: Vec<Buffer> = input_buffers.to_vec();
     let mut in_progress: Vec<u8> = Vec::new();
     let mut out_views: Vec<u128> = Vec::with_capacity(string_view_array.len());
-    let mut referenced_input_buffers = false;
+    let mut referenced_input_buffers = vec![false; input_buf_count];
 
     for i in 0..string_view_array.len() {
         if string_view_array.is_null(i) {
@@ -1073,13 +1128,25 @@ fn regexp_replace_string_view_zero_copy(
             // `val.len() > 12`, so `input_views[i]` is an outlined view pointing
             // into `input_buffers[input_bv.buffer_index]`.
             let input_bv = ByteView::from(input_views[i]);
-            let rel_offset = res_start - val_start;
-            if let Some(new_offset) = checked_slice_offset(input_bv.offset, rel_offset) {
-                // `res_len <= val.len() <= u32::MAX` because `val` came from a valid
-                // `StringViewArray`, and `new_offset` is checked to fit in `u32`.
-                out_views.push(make_view(res_bytes, input_bv.buffer_index, new_offset));
-                referenced_input_buffers = true;
+            if res_start == val_start && res_len == val.len() {
+                out_views.push(input_views[i]);
+                referenced_input_buffers[input_bv.buffer_index as usize] = true;
                 zero_copied = true;
+            } else {
+                let rel_offset = res_start - val_start;
+                if let Some(new_offset) =
+                    checked_slice_offset(input_bv.offset, rel_offset)
+                {
+                    // `res_len <= val.len() <= u32::MAX` because `val` came from a valid
+                    // `StringViewArray`, and `new_offset` is checked to fit in `u32`.
+                    out_views.push(make_view(
+                        res_bytes,
+                        input_bv.buffer_index,
+                        new_offset,
+                    ));
+                    referenced_input_buffers[input_bv.buffer_index as usize] = true;
+                    zero_copied = true;
+                }
             }
         }
 
@@ -1109,16 +1176,26 @@ fn regexp_replace_string_view_zero_copy(
     if !in_progress.is_empty() {
         out_buffers.push(Buffer::from_vec(in_progress));
     }
-    if !referenced_input_buffers && input_buf_count > 0 {
-        out_buffers.drain(..input_buf_count);
+    if input_buf_count > 0 && referenced_input_buffers.iter().any(|&used| !used) {
+        // Drop every unreferenced input buffer and remap remaining buffer
+        // indices to a contiguous `0..` range.
+        let total_bufs = out_buffers.len();
+        let mut remap = vec![0u32; total_bufs];
+        let mut compacted = Vec::with_capacity(total_bufs);
+        for (old_idx, buf) in out_buffers.into_iter().enumerate() {
+            let keep =
+                old_idx >= input_buf_count || referenced_input_buffers[old_idx];
+            if keep {
+                remap[old_idx] = compacted.len() as u32;
+                compacted.push(buf);
+            }
+        }
+        out_buffers = compacted;
         if !out_buffers.is_empty() {
-            // `input_buf_count` is guaranteed to fit in `u32` because every
-            // generated view validated `out_buffers.len() <= u32::MAX`.
-            let shift = input_buf_count as u32;
             for view in &mut out_views {
                 let mut bv = ByteView::from(*view);
                 if bv.length > 12 {
-                    bv.buffer_index -= shift;
+                    bv.buffer_index = remap[bv.buffer_index as usize];
                     *view = bv.into();
                 }
             }
@@ -1760,7 +1837,8 @@ mod tests {
             None,
         ]);
         let input_buf_count = input.data_buffers().len();
-        let input_first_ptr = input.data_buffers()[0].as_ptr();
+        let borrowed_buf_idx = ByteView::from(input.views()[1]).buffer_index as usize;
+        let borrowed_buf_ptr = input.data_buffers()[borrowed_buf_idx].as_ptr();
 
         let result = regexp_replace_static_pattern_replace::<i32>(&[
             Arc::new(input),
@@ -1772,14 +1850,88 @@ mod tests {
         let out_view = result.as_string_view();
         out_view.to_data().validate_full().unwrap();
 
-        // Both the borrowed input buffer and >= 2 flushed generated buffers exist.
-        assert!(out_view.data_buffers().len() >= input_buf_count + 2);
-        assert_eq!(out_view.data_buffers()[0].as_ptr(), input_first_ptr);
+        // Only the borrowed input buffer is retained while unreferenced
+        // input buffers are compacted away, alongside >= 2 flushed generated buffers.
+        assert!(out_view.data_buffers().len() >= 3);
+        assert!(out_view.data_buffers().len() <= input_buf_count + 2);
+        assert_eq!(out_view.data_buffers()[0].as_ptr(), borrowed_buf_ptr);
         assert_eq!(out_view.value(0), format!("UPDATED_{}", "a".repeat(1_200_000)));
         assert_eq!(out_view.value(1), borrowed);
         assert_eq!(out_view.value(2), format!("UPDATED_{}", "b".repeat(1_200_000)));
         assert_eq!(out_view.value(3), boundary_utf8_inline);
         assert_eq!(out_view.value(4), "UPDATED_café_12345");
         assert!(out_view.is_null(5));
+    }
+
+    #[test]
+    fn test_utf8view_general_single_capture_group_zero_copy_and_compaction() {
+        // Pattern without trailing `.*$` exercises `SingleCaptureGroup` (not
+        // `PrefixDelimExtractor` or `ShortRegex`), including `\2`, inline <=12 B,
+        // outlined >12 B zero-copy slicing, non-matching rows, NULLs, and flags.
+        let mut builder = StringViewBuilder::with_capacity(6)
+            .with_fixed_block_size(128);
+        builder.append_value("tag:aa:long-captured-domain-name.example.org:end");
+        builder.append_value("tag:bb:short:end");
+        builder.append_value("no-match-outlined-string-preserved-zero-copy");
+        builder.append_null();
+        // Force a second input buffer whose only string shrinks to inline <= 12 B
+        // so that buffer becomes unreferenced and must be compacted out.
+        builder.append_value(format!("tag:cc:tiny:end_{}", "z".repeat(140)));
+        builder.append_value("TAG:DD:case-insensitive-capture-value:END");
+        let input = builder.finish();
+        assert!(input.data_buffers().len() >= 2);
+        let first_buf_ptr = input.data_buffers()[0].as_ptr();
+
+        // Case-sensitive `\2` extraction (row 4 does not match because of `_zzz...`).
+        let out = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(input.clone()),
+            Arc::new(StringArray::from(vec![r"^tag:([a-z]+):([^:]+):end$"])),
+            Arc::new(StringArray::from(vec![r"\2"])),
+        ])
+        .unwrap();
+        let out_view = out.as_string_view();
+        out_view.to_data().validate_full().unwrap();
+        assert_eq!(out_view.value(0), "long-captured-domain-name.example.org");
+        assert_eq!(out_view.value(1), "short");
+        assert_eq!(
+            out_view.value(2),
+            "no-match-outlined-string-preserved-zero-copy"
+        );
+        assert!(out_view.is_null(3));
+        assert_eq!(
+            out_view.value(4),
+            format!("tag:cc:tiny:end_{}", "z".repeat(140))
+        );
+        assert_eq!(out_view.value(5), "TAG:DD:case-insensitive-capture-value:END");
+        // Row 0 (`> 12 B`) and row 2 were zero-copy sliced from input buffer 0.
+        assert_eq!(out_view.data_buffers()[0].as_ptr(), first_buf_ptr);
+
+        // With `'i'` flag and optional `_z+` suffix, row 4 shrinks to inline `"tiny"`
+        // so its dedicated input buffer is dropped during compaction!
+        let out_ci = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(input.clone()),
+            Arc::new(StringArray::from(vec![
+                r"^tag:([a-z]+):([^:]+):end(?:_z+)?$",
+            ])),
+            Arc::new(StringArray::from(vec![r"\2"])),
+            Arc::new(StringArray::from(vec!["i"])),
+        ])
+        .unwrap();
+        let out_ci_view = out_ci.as_string_view();
+        out_ci_view.to_data().validate_full().unwrap();
+        assert_eq!(out_ci_view.value(0), "long-captured-domain-name.example.org");
+        assert_eq!(out_ci_view.value(1), "short");
+        assert_eq!(
+            out_ci_view.value(2),
+            "no-match-outlined-string-preserved-zero-copy"
+        );
+        assert!(out_ci_view.is_null(3));
+        assert_eq!(out_ci_view.value(4), "tiny");
+        assert_eq!(out_ci_view.value(5), "case-insensitive-capture-value");
+        assert!(
+            out_ci_view.data_buffers().len() < input.data_buffers().len(),
+            "unreferenced input buffer should be compacted away"
+        );
+        assert_eq!(out_ci_view.data_buffers()[0].as_ptr(), first_buf_ptr);
     }
 }

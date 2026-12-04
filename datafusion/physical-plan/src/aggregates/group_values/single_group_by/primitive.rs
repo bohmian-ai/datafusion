@@ -258,7 +258,15 @@ where
 
         let array: PrimitiveArray<T> = match emit_to {
             EmitTo::All => {
-                self.map.clear();
+                // Keep small tables warm for reuse, but drop large tables
+                // instead of memset-clearing megabytes of control bytes right
+                // before stream teardown or OOM recovery.
+                const LARGE_TABLE_DROP_THRESHOLD: usize = 65_536;
+                if self.map.capacity() >= LARGE_TABLE_DROP_THRESHOLD {
+                    let _ = std::mem::take(&mut self.map);
+                } else {
+                    self.map.clear();
+                }
                 build_primitive(std::mem::take(&mut self.values), self.null_group.take())
             }
             EmitTo::First(n) => {
@@ -491,6 +499,20 @@ mod tests {
         let new_null_group = groups[0];
         assert_eq!(new_null_group, 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn large_emit_all_drops_hash_table_instead_of_clear_churn() -> Result<()> {
+        let mut gv = GroupValuesPrimitive::<Int32Type>::new(DataType::Int32);
+        let arr: ArrayRef = Arc::new(Int32Array::from_iter_values(0..70_000i32));
+        let mut groups = Vec::new();
+        gv.intern(&[arr], &mut groups)?;
+        assert!(gv.map.capacity() >= 65_536);
+
+        let emitted = gv.emit(EmitTo::All)?;
+        assert_eq!(emitted[0].len(), 70_000);
+        assert_eq!(gv.map.allocation_size(), 0);
         Ok(())
     }
 }

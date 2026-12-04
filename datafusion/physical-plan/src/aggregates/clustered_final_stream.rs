@@ -646,7 +646,10 @@ mod tests {
         // and replays. Channel inputs return Pending after each supplied batch,
         // making this interleaving independent of task scheduling.
         let (second_sender, mut second) = new_stream(1)?;
-        for batch in 0..55 {
+        for batch in 0..200 {
+            if pool.reserved() > 500 * 1024 {
+                break;
+            }
             second_sender
                 .unbounded_send(Ok(make_batch(1, batch * 128)))
                 .unwrap();
