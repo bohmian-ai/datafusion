@@ -2510,6 +2510,8 @@ impl ExecutionPlan for AggregateExec {
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
+            // Runtime local execution state, rebuilt empty on decode.
+            two_level_hub: _,
         } = self;
 
         let group_by = self.group_by();
