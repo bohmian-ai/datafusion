@@ -597,242 +597,8 @@ fn get_or_insert_u64_limited(
     }
 }
 
-/// Non-zero 32-bit hash tag derived from `sub_hash` (`0` marks an empty slot in
-/// [`U128RadixBucket`]).
-#[inline]
-fn u128_bucket_tag(sub_hash: u64) -> u32 {
-    let h = sub_hash as u32;
-    if h == 0 { 1 } else { h }
-}
-
-/// Compact 24-byte (8-byte aligned, zero padding) open-addressed slot stored in
-/// [`U128RadixBucket`].
-///
-/// Storing `key` as `(key_lo, key_hi)` avoids the 8-byte alignment padding that
-/// a `u128` field would introduce, cutting per-slot size from 33 bytes
-/// (`hashbrown::HashTable<U128Entry>`) to 24 bytes and enabling zero-rehash
-/// bucket growth via the stored 32-bit `tag`.
-#[derive(Clone, Copy)]
-struct U128Slot {
-    key_lo: u64,
-    key_hi: u64,
-    /// Non-zero 32-bit mixed hash tag (`0` denotes an empty slot).
-    tag: u32,
-    /// Group index (`0..u32::MAX`).
-    group_idx: u32,
-}
-
-impl U128Slot {
-    const EMPTY: Self = Self {
-        key_lo: 0,
-        key_hi: 0,
-        tag: 0,
-        group_idx: 0,
-    };
-
-    #[inline]
-    fn from_key(key: u128, tag: u32, group_idx: u32) -> Self {
-        Self {
-            key_lo: key as u64,
-            key_hi: (key >> 64) as u64,
-            tag,
-            group_idx,
-        }
-    }
-
-    #[inline]
-    fn matches_key(self, key: u128) -> bool {
-        self.key_lo == (key as u64) && self.key_hi == ((key >> 64) as u64)
-    }
-}
-
-/// Power-of-two linear-probing hash table used for each of the 256 radix
-/// buckets in [`U128GroupTable::TwoLevel`].
-///
-/// Directly owns its slot array and bitmask so [`Self::prefetch`] issues a real
-/// DRAM cache-line prefetch for the exact target slot address.
-struct U128RadixBucket {
-    slots: Vec<U128Slot>,
-    mask: usize,
-    len: usize,
-    grow_at: usize,
-}
-
-impl U128RadixBucket {
-    /// Minimum power-of-two slot count for an allocated bucket.
-    const MIN_SLOTS: usize = 16;
-
-    /// Creates a bucket pre-sized for at least `min_entries` entries at <= 62.5%
-    /// load factor.
-    fn with_capacity(min_entries: usize) -> Self {
-        let needed_slots = min_entries
-            .saturating_mul(8)
-            .div_ceil(5)
-            .max(Self::MIN_SLOTS)
-            .next_power_of_two();
-        Self {
-            slots: vec![U128Slot::EMPTY; needed_slots],
-            mask: needed_slots - 1,
-            len: 0,
-            grow_at: (needed_slots * 5) / 8,
-        }
-    }
-
-    /// Returns the heap allocation size in bytes.
-    #[inline]
-    fn allocation_size(&self) -> usize {
-        self.slots.capacity() * size_of::<U128Slot>()
-    }
-
-    /// Prefetches the exact DRAM cache line containing the initial probe slot
-    /// for `sub_hash`.
-    #[inline]
-    fn prefetch(&self, sub_hash: u64) {
-        let tag = u128_bucket_tag(sub_hash);
-        let idx = (tag as usize) & self.mask;
-        // SAFETY: `self.slots` is always non-empty (`>= MIN_SLOTS`) and
-        // `idx <= self.mask == self.slots.len() - 1`.
-        prefetch_read(unsafe { self.slots.as_ptr().add(idx) });
-    }
-
-    /// Probes for `(tag, key)`, returning `Ok(group_idx)` on hit or
-    /// `Err(empty_slot_idx)` on miss.
-    #[inline]
-    fn probe(&self, tag: u32, key: u128) -> Result<usize, usize> {
-        let mut idx = (tag as usize) & self.mask;
-        loop {
-            // SAFETY: `idx <= self.mask < self.slots.len()`, and `self.len < self.grow_at < self.slots.len()`
-            // guarantees an empty slot is always reachable.
-            let slot = unsafe { *self.slots.get_unchecked(idx) };
-            if slot.tag == 0 {
-                return Err(idx);
-            }
-            if slot.tag == tag && slot.matches_key(key) {
-                return Ok(slot.group_idx as usize);
-            }
-            idx = (idx + 1) & self.mask;
-        }
-    }
-
-    /// Inserts a new entry directly at `empty_idx` and doubles the slot array
-    /// if the load factor reaches 62.5%.
-    #[inline]
-    fn insert_at(&mut self, empty_idx: usize, tag: u32, key: u128, group_idx: usize) {
-        debug_assert_ne!(tag, 0);
-        let group_idx_u32 =
-            u32::try_from(group_idx).expect("U128GroupTable group index fits in u32");
-        // SAFETY: `empty_idx` was returned by `probe` and is `< self.slots.len()`.
-        unsafe {
-            *self.slots.get_unchecked_mut(empty_idx) =
-                U128Slot::from_key(key, tag, group_idx_u32);
-        }
-        self.len += 1;
-        if self.len >= self.grow_at {
-            self.grow();
-        }
-    }
-
-    /// Inserts a known-unique entry without key equality checks.
-    #[inline]
-    fn insert_unique(&mut self, tag: u32, key: u128, group_idx: usize) {
-        debug_assert_ne!(tag, 0);
-        let group_idx_u32 =
-            u32::try_from(group_idx).expect("U128GroupTable group index fits in u32");
-        let mut idx = (tag as usize) & self.mask;
-        loop {
-            // SAFETY: `idx <= self.mask < self.slots.len()`.
-            let slot = unsafe { self.slots.get_unchecked_mut(idx) };
-            if slot.tag == 0 {
-                *slot = U128Slot::from_key(key, tag, group_idx_u32);
-                break;
-            }
-            idx = (idx + 1) & self.mask;
-        }
-        self.len += 1;
-        if self.len >= self.grow_at {
-            self.grow();
-        }
-    }
-
-    /// Doubles the slot array and redistributes occupied slots using their
-    /// stored 32-bit `tag` without rehashing keys.
-    #[cold]
-    fn grow(&mut self) {
-        let new_cap = (self.slots.len() * 2).max(Self::MIN_SLOTS);
-        self.rehash_to(new_cap);
-    }
-
-    /// Rebuilds the slot array with `new_cap` (a power of two) slots.
-    fn rehash_to(&mut self, new_cap: usize) {
-        debug_assert!(new_cap.is_power_of_two() && new_cap >= Self::MIN_SLOTS);
-        let new_mask = new_cap - 1;
-        let mut new_slots = vec![U128Slot::EMPTY; new_cap];
-        for slot in &self.slots {
-            if slot.tag != 0 {
-                let mut idx = (slot.tag as usize) & new_mask;
-                while new_slots[idx].tag != 0 {
-                    idx = (idx + 1) & new_mask;
-                }
-                new_slots[idx] = *slot;
-            }
-        }
-        self.slots = new_slots;
-        self.mask = new_mask;
-        self.grow_at = (new_cap * 5) / 8;
-    }
-
-    /// Retains entries with `group_idx >= n`, shifting their indices down by
-    /// `n`, and rebuilds a tombstone-free slot table.
-    fn retain_shift(&mut self, n: usize) {
-        let mut kept = 0usize;
-        for slot in &self.slots {
-            if slot.tag != 0 && (slot.group_idx as usize) >= n {
-                kept += 1;
-            }
-        }
-        let target_cap = kept
-            .saturating_mul(8)
-            .div_ceil(5)
-            .max(Self::MIN_SLOTS)
-            .next_power_of_two();
-        let new_mask = target_cap - 1;
-        let mut new_slots = vec![U128Slot::EMPTY; target_cap];
-        for slot in &self.slots {
-            if slot.tag != 0
-                && let Some(shifted) = (slot.group_idx as usize).checked_sub(n)
-            {
-                let mut updated = *slot;
-                updated.group_idx = shifted as u32;
-                let mut idx = (updated.tag as usize) & new_mask;
-                while new_slots[idx].tag != 0 {
-                    idx = (idx + 1) & new_mask;
-                }
-                new_slots[idx] = updated;
-            }
-        }
-        self.slots = new_slots;
-        self.mask = new_mask;
-        self.len = kept;
-        self.grow_at = (target_cap * 5) / 8;
-    }
-
-    /// Shrinks the slot array to the smallest power of two that keeps load
-    /// factor <= 62.5%.
-    fn shrink_to_fit(&mut self) {
-        let target_cap = self
-            .len
-            .saturating_mul(8)
-            .div_ceil(5)
-            .max(Self::MIN_SLOTS)
-            .next_power_of_two();
-        if target_cap < self.slots.len() {
-            self.rehash_to(target_cap);
-        }
-    }
-}
-
-/// Entry stored in [`U128GroupTable::Single`].
-#[derive(Clone, Copy)]
+/// Entry stored in [`U128GroupTable`].
+#[derive(Debug, Clone, Copy)]
 struct U128Entry {
     key: u128,
     group_idx: usize,
@@ -843,7 +609,7 @@ struct U128Entry {
 enum U128GroupTable {
     Single(HashTable<U128Entry>),
     TwoLevel {
-        buckets: Box<[U128RadixBucket; NUM_BUCKETS]>,
+        buckets: Box<[HashTable<U128Entry>; NUM_BUCKETS]>,
         len: usize,
     },
 }
@@ -866,21 +632,18 @@ impl U128GroupTable {
         match self {
             Self::Single(t) => t.allocation_size(),
             Self::TwoLevel { buckets, .. } => {
-                size_of::<[U128RadixBucket; NUM_BUCKETS]>()
-                    + buckets
-                        .iter()
-                        .map(U128RadixBucket::allocation_size)
-                        .sum::<usize>()
+                size_of::<[HashTable<U128Entry>; NUM_BUCKETS]>()
+                    + buckets.iter().map(HashTable::allocation_size).sum::<usize>()
             }
         }
     }
 
-    /// Prefetches the exact DRAM slot cache line for `hash` when in two-level
-    /// mode.
+    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
     #[inline]
     fn prefetch(&self, hash: u64) {
         if let Self::TwoLevel { buckets, .. } = self {
-            buckets[two_level_bucket(hash)].prefetch(two_level_sub_hash(hash));
+            let bucket_ptr = &raw const buckets[two_level_bucket(hash)];
+            prefetch_read(bucket_ptr);
         }
     }
 
@@ -923,16 +686,33 @@ impl U128GroupTable {
                 }
             }
             Self::TwoLevel { buckets, len } => {
-                let tag = u128_bucket_tag(two_level_sub_hash(hash));
+                let sub_hash = two_level_sub_hash(hash);
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                match bucket.probe(tag, key) {
-                    Ok(group_idx) => group_idx,
-                    Err(slot_idx) => {
-                        let group_idx = make_group_idx();
-                        bucket.insert_at(slot_idx, tag, key, group_idx);
-                        *len += 1;
-                        group_idx
+                if bucket.len() < bucket.capacity() {
+                    match bucket.entry(
+                        sub_hash,
+                        |e| e.key == key,
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    ) {
+                        HashEntry::Occupied(occ) => occ.get().group_idx,
+                        HashEntry::Vacant(vac) => {
+                            let group_idx = make_group_idx();
+                            vac.insert(U128Entry { key, group_idx });
+                            *len += 1;
+                            group_idx
+                        }
                     }
+                } else if let Some(found) = bucket.find(sub_hash, |e| e.key == key) {
+                    found.group_idx
+                } else {
+                    let group_idx = make_group_idx();
+                    bucket.insert_unique(
+                        sub_hash,
+                        U128Entry { key, group_idx },
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    );
+                    *len += 1;
+                    group_idx
                 }
             }
         };
@@ -985,17 +765,35 @@ impl U128GroupTable {
                 }
             }
             Self::TwoLevel { buckets, len } => {
-                let tag = u128_bucket_tag(two_level_sub_hash(hash));
+                let sub_hash = two_level_sub_hash(hash);
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                match bucket.probe(tag, key) {
-                    Ok(group_idx) => Some(group_idx),
-                    Err(slot_idx) if can_insert => {
-                        let group_idx = make_group_idx();
-                        bucket.insert_at(slot_idx, tag, key, group_idx);
-                        *len += 1;
-                        Some(group_idx)
+                if can_insert && bucket.len() < bucket.capacity() {
+                    match bucket.entry(
+                        sub_hash,
+                        |e| e.key == key,
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    ) {
+                        HashEntry::Occupied(occ) => Some(occ.get().group_idx),
+                        HashEntry::Vacant(vac) => {
+                            let group_idx = make_group_idx();
+                            vac.insert(U128Entry { key, group_idx });
+                            *len += 1;
+                            Some(group_idx)
+                        }
                     }
-                    Err(_) => None,
+                } else if let Some(found) = bucket.find(sub_hash, |e| e.key == key) {
+                    Some(found.group_idx)
+                } else if can_insert {
+                    let group_idx = make_group_idx();
+                    bucket.insert_unique(
+                        sub_hash,
+                        U128Entry { key, group_idx },
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    );
+                    *len += 1;
+                    Some(group_idx)
+                } else {
+                    None
                 }
             }
         };
@@ -1005,8 +803,7 @@ impl U128GroupTable {
         result
     }
 
-    /// Migrates all entries from the single flat table into 256 compact
-    /// [`U128RadixBucket`]s.
+    /// Migrates all entries from the single flat table into 256 radix buckets.
     #[cold]
     fn promote_to_two_level(&mut self, random_state: &RandomState) {
         let old = std::mem::replace(self, Self::Single(HashTable::new()));
@@ -1016,22 +813,22 @@ impl U128GroupTable {
         };
 
         let len = table.len();
-        let per_bucket_cap = (len / NUM_BUCKETS).max(U128RadixBucket::MIN_SLOTS);
+        let per_bucket_cap = (len / NUM_BUCKETS).max(16);
         let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
         for _ in 0..NUM_BUCKETS {
-            buckets_vec.push(U128RadixBucket::with_capacity(per_bucket_cap));
+            buckets_vec.push(HashTable::with_capacity(per_bucket_cap));
         }
-        let mut buckets: Box<[U128RadixBucket; NUM_BUCKETS]> = buckets_vec
+        let mut buckets: Box<[HashTable<U128Entry>; NUM_BUCKETS]> = buckets_vec
             .into_boxed_slice()
             .try_into()
-            .ok()
-            .expect("NUM_BUCKETS buckets constructed");
+            .expect("NUM_BUCKETS tables constructed");
 
         for entry in table.drain() {
             let h = hash_u128(entry.key, random_state);
-            let tag = u128_bucket_tag(two_level_sub_hash(h));
             let bucket = &mut buckets[two_level_bucket(h)];
-            bucket.insert_unique(tag, entry.key, entry.group_idx);
+            bucket.insert_unique(two_level_sub_hash(h), entry, |e| {
+                two_level_sub_hash(hash_u128(e.key, random_state))
+            });
         }
 
         *self = Self::TwoLevel { buckets, len };
@@ -1053,8 +850,14 @@ impl U128GroupTable {
             Self::TwoLevel { buckets, len } => {
                 let mut kept = 0usize;
                 for bucket in buckets.iter_mut() {
-                    bucket.retain_shift(n);
-                    kept += bucket.len;
+                    bucket.retain(|e| match e.group_idx.checked_sub(n) {
+                        Some(new_idx) => {
+                            e.group_idx = new_idx;
+                            true
+                        }
+                        None => false,
+                    });
+                    kept += bucket.len();
                 }
                 *len = kept;
             }
@@ -1069,7 +872,9 @@ impl U128GroupTable {
             }
             Self::TwoLevel { buckets, .. } => {
                 for bucket in buckets.iter_mut() {
-                    bucket.shrink_to_fit();
+                    bucket.shrink_to_fit(|e| {
+                        two_level_sub_hash(hash_u128(e.key, random_state))
+                    });
                 }
             }
         }
@@ -1154,9 +959,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
         debug_assert_eq!(n_rows, arr1.len());
 
         groups.clear();
-        groups
-            .try_reserve(n_rows)
-            .map_err(|e| datafusion_common::DataFusionError::ResourcesExhausted(e.to_string()))?;
+        groups.try_reserve(n_rows).map_err(|e| {
+            datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        })?;
 
         let slice0 = extract_input_slice(arr0.as_ref());
         let slice1 = extract_input_slice(arr1.as_ref());
@@ -1166,9 +971,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
 
         if !has_nulls {
             self.hashes_buffer.clear();
-            self.hashes_buffer
-                .try_reserve(n_rows)
-                .map_err(|e| datafusion_common::DataFusionError::ResourcesExhausted(e.to_string()))?;
+            self.hashes_buffer.try_reserve(n_rows).map_err(|e| {
+                datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+            })?;
             for row in 0..n_rows {
                 let v0 = slice0.get(row);
                 let v1 = slice1.get(row);
@@ -1311,9 +1116,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
         debug_assert_eq!(n_rows, arr1.len());
 
         groups.clear();
-        groups
-            .try_reserve(n_rows)
-            .map_err(|e| datafusion_common::DataFusionError::ResourcesExhausted(e.to_string()))?;
+        groups.try_reserve(n_rows).map_err(|e| {
+            datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        })?;
 
         let slice0 = extract_input_slice(arr0.as_ref());
         let slice1 = extract_input_slice(arr1.as_ref());
@@ -1324,9 +1129,9 @@ impl GroupValues for GroupValuesTwoPrimitive {
 
         if !has_nulls {
             self.hashes_buffer.clear();
-            self.hashes_buffer
-                .try_reserve(n_rows)
-                .map_err(|e| datafusion_common::DataFusionError::ResourcesExhausted(e.to_string()))?;
+            self.hashes_buffer.try_reserve(n_rows).map_err(|e| {
+                datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+            })?;
             for row in 0..n_rows {
                 let v0 = slice0.get(row);
                 let v1 = slice1.get(row);
@@ -1827,38 +1632,5 @@ mod tests {
         assert!(skipped);
         assert_eq!(groups, vec![0, usize::MAX]);
         assert_eq!(gv1.col1_only.allocation_size(), alloc_before);
-    }
-
-    #[test]
-    fn test_u128_radix_bucket_compact_slot_and_retain_shift() {
-        assert_eq!(size_of::<U128Slot>(), 24);
-
-        let mut bucket = U128RadixBucket::with_capacity(16);
-        for i in 0..150usize {
-            let key = ((i as u128) << 64) | (i as u128 * 7);
-            let sub_hash = two_level_sub_hash(i as u64);
-            bucket.prefetch(sub_hash);
-            let tag = u128_bucket_tag(sub_hash);
-            let slot_idx = bucket.probe(tag, key).unwrap_err();
-            bucket.insert_at(slot_idx, tag, key, i);
-        }
-        bucket.retain_shift(50);
-        assert_eq!(bucket.len, 100);
-        for i in 0..50usize {
-            let key = ((i as u128) << 64) | (i as u128 * 7);
-            let tag = u128_bucket_tag(two_level_sub_hash(i as u64));
-            assert!(bucket.probe(tag, key).is_err());
-        }
-        for i in 50..150usize {
-            let key = ((i as u128) << 64) | (i as u128 * 7);
-            let tag = u128_bucket_tag(two_level_sub_hash(i as u64));
-            assert_eq!(bucket.probe(tag, key), Ok(i - 50));
-        }
-        bucket.shrink_to_fit();
-        for i in 50..150usize {
-            let key = ((i as u128) << 64) | (i as u128 * 7);
-            let tag = u128_bucket_tag(two_level_sub_hash(i as u64));
-            assert_eq!(bucket.probe(tag, key), Ok(i - 50));
-        }
     }
 }

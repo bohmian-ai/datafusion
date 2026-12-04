@@ -33,7 +33,6 @@ use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use datafusion_physical_expr::expressions::Column;
 use futures::stream::{Stream, StreamExt};
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use super::aggregate_hash_table::{
     AggregateHashTable, ClusteredAggregateTableMetrics, FinalMarker,
@@ -43,6 +42,9 @@ use super::order::GroupClusteringMode;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, AggregateKind, AggregateMode};
 use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
+use crate::repartition::distributor_channels::{
+    DistributionReceiver, DistributionSender, channels as distributor_channels,
+};
 use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
 use crate::spill::SpillManager;
 use crate::stream::RecordBatchStreamAdapter;
@@ -174,13 +176,16 @@ pub(super) fn can_use_two_level_bucket_merge(
 }
 
 /// Shared per-execution coordinator connecting `M` Partial worker tasks to `N`
-/// Final partition streams via direct per-partition channels with accounted
-/// buffering, panic supervision, and explicit cancellation.
+/// Final partition streams via backpressured distributor channels with a single
+/// shared memory reservation, panic supervision, and explicit cancellation.
 pub(super) struct TwoLevelMergeHub {
-    receivers: Mutex<Vec<Option<mpsc::UnboundedReceiver<Result<QueuedChunk>>>>>,
+    receivers: Mutex<Vec<Option<DistributionReceiver<QueuedChunk>>>>,
     claimed_count: Mutex<usize>,
     num_output_partitions: usize,
     cancelled: Arc<AtomicBool>,
+    /// First fatal error or worker panic recorded by any Partial worker.
+    /// Checked by Final streams so errors and panics never appear as clean EOF.
+    fatal_error: Arc<Mutex<Option<DataFusionError>>>,
     /// Background handles for spawned Partial worker tasks; aborted and dropped
     /// on cancellation or when the hub is dropped.
     workers: Mutex<Vec<SpawnedTask<()>>>,
@@ -219,18 +224,25 @@ impl TwoLevelMergeHub {
         let partial_schema = partial_agg.schema();
         let spill_compression = context.session_config().spill_compression();
 
-        let mut senders = Vec::with_capacity(num_output_partitions);
-        let mut receivers = Vec::with_capacity(num_output_partitions);
-        let mut queue_reservations = Vec::with_capacity(num_output_partitions);
+        // Use DataFusion's gated distributor channels so Partial workers
+        // backpressure cleanly when all Final partitions have buffered work
+        // while still allowing progress when one Final partition is delayed.
+        let (senders, raw_receivers) =
+            distributor_channels::<QueuedChunk>(num_output_partitions);
+        let receivers: Vec<Option<DistributionReceiver<QueuedChunk>>> =
+            raw_receivers.into_iter().map(Some).collect();
+
+        // Register a single shared reservation for the hub queue instead of
+        // one per output partition so `FairSpillPool` does not halve the fair
+        // share of every Final hash table.
+        let queue_reservation = Arc::new(Mutex::new(
+            MemoryConsumer::new("TwoLevelMergeHubQueue")
+                .with_can_spill(can_spill)
+                .register(context.memory_pool()),
+        ));
+
         let mut spill_managers = Vec::with_capacity(num_output_partitions);
         for p in 0..num_output_partitions {
-            let (tx, rx) = mpsc::unbounded_channel();
-            senders.push(tx);
-            receivers.push(Some(rx));
-            let res = MemoryConsumer::new(format!("TwoLevelMergeHubQueue[{p}]"))
-                .with_can_spill(can_spill)
-                .register(context.memory_pool());
-            queue_reservations.push(Arc::new(Mutex::new(res)));
             let spill_mgr = SpillManager::new(
                 context.runtime_env(),
                 SpillMetrics::new(&final_agg.metrics, p),
@@ -251,27 +263,28 @@ impl TwoLevelMergeHub {
         }
 
         let cancelled = Arc::new(AtomicBool::new(false));
+        let fatal_error = Arc::new(Mutex::new(None));
         let hub = Arc::new(Self {
             receivers: Mutex::new(receivers),
             claimed_count: Mutex::new(0),
             num_output_partitions,
             cancelled: Arc::clone(&cancelled),
+            fatal_error: Arc::clone(&fatal_error),
             workers: Mutex::new(Vec::with_capacity(num_input_partitions)),
             spill_managers: spill_managers.clone(),
         });
 
-        let senders = Arc::new(senders);
-        let queue_reservations = Arc::new(queue_reservations);
         let worker_spill_managers = Arc::new(spill_managers);
         let group_col_indices = Arc::new(group_col_indices);
         let mut workers = Vec::with_capacity(num_input_partitions);
 
         for stream in partial_streams {
-            let worker_senders = Arc::clone(&senders);
-            let worker_queue_reservations = Arc::clone(&queue_reservations);
+            let worker_senders = senders.clone();
+            let worker_queue_reservation = Arc::clone(&queue_reservation);
             let worker_spill_mgrs = Arc::clone(&worker_spill_managers);
             let worker_group_cols = Arc::clone(&group_col_indices);
             let worker_cancelled = Arc::clone(&cancelled);
+            let worker_fatal_error = Arc::clone(&fatal_error);
             let weak_hub = Arc::downgrade(&hub);
             workers.push(SpawnedTask::spawn(async move {
                 run_partial_worker(
@@ -279,15 +292,19 @@ impl TwoLevelMergeHub {
                     worker_group_cols,
                     num_output_partitions,
                     worker_senders,
-                    worker_queue_reservations,
+                    worker_queue_reservation,
                     worker_spill_mgrs,
                     can_spill,
                     worker_cancelled,
+                    worker_fatal_error,
                     weak_hub,
                 )
                 .await;
             }));
         }
+        // Drop the local prototype senders so channels close as soon as all
+        // worker tasks finish or are aborted.
+        drop(senders);
         *hub.workers.lock() = workers;
 
         Ok(hub)
@@ -338,6 +355,11 @@ impl TwoLevelMergeHub {
         self.spill_managers[partition].clone()
     }
 
+    /// Returns a clone of the shared fatal-error slot for Final streams to check.
+    fn fatal_error(&self) -> Arc<Mutex<Option<DataFusionError>>> {
+        Arc::clone(&self.fatal_error)
+    }
+
     /// Claims the receiver for Final `partition`.
     ///
     /// Returns `(receiver, all_claimed)` where `all_claimed` is `true` when
@@ -350,7 +372,7 @@ impl TwoLevelMergeHub {
     fn take_receiver(
         &self,
         partition: usize,
-    ) -> Result<(mpsc::UnboundedReceiver<Result<QueuedChunk>>, bool)> {
+    ) -> Result<(DistributionReceiver<QueuedChunk>, bool)> {
         if self.is_cancelled() {
             return Err(internal_datafusion_err!(
                 "TwoLevelMergeHub was cancelled before partition {partition} claimed its receiver"
@@ -375,21 +397,21 @@ impl TwoLevelMergeHub {
 /// Drop guard supervising a spawned Partial worker task.
 ///
 /// If the worker unwinds due to a panic before marking `completed_normally`,
-/// this guard broadcasts a `DataFusionError::Internal` error to all Final
-/// partition streams and cancels remaining workers so panics can never appear
-/// as a clean EOF.
+/// this guard records a `DataFusionError::Internal` error in `fatal_error`
+/// and cancels the hub (aborting remaining workers and closing all channels)
+/// so panics can never appear as a clean EOF.
 struct WorkerCompletionGuard {
     completed_normally: bool,
     cancelled: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<DataFusionError>>>,
     hub: Weak<TwoLevelMergeHub>,
-    senders: Arc<Vec<mpsc::UnboundedSender<Result<QueuedChunk>>>>,
 }
 
 impl Drop for WorkerCompletionGuard {
     fn drop(&mut self) {
         if !self.completed_normally && !self.cancelled.load(Ordering::Acquire) {
-            broadcast_error(
-                &self.senders,
+            record_fatal_error(
+                &self.fatal_error,
                 &internal_datafusion_err!(
                     "Partial hash aggregate worker panicked unexpectedly"
                 ),
@@ -410,22 +432,23 @@ async fn run_partial_worker(
     mut stream: SendableRecordBatchStream,
     group_col_indices: Arc<Vec<usize>>,
     num_output_partitions: usize,
-    senders: Arc<Vec<mpsc::UnboundedSender<Result<QueuedChunk>>>>,
-    queue_reservations: Arc<Vec<Arc<Mutex<MemoryReservation>>>>,
+    senders: Vec<DistributionSender<QueuedChunk>>,
+    queue_reservation: Arc<Mutex<MemoryReservation>>,
     spill_managers: Arc<Vec<SpillManager>>,
     can_spill: bool,
     cancelled: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<DataFusionError>>>,
     weak_hub: Weak<TwoLevelMergeHub>,
 ) {
     let mut completion_guard = WorkerCompletionGuard {
         completed_normally: false,
         cancelled: Arc::clone(&cancelled),
+        fatal_error,
         hub: weak_hub,
-        senders: Arc::clone(&senders),
     };
 
     let fail_and_cancel = |guard: &mut WorkerCompletionGuard, err: &DataFusionError| {
-        broadcast_error(&guard.senders, err);
+        record_fatal_error(&guard.fatal_error, err);
         guard.completed_normally = true;
         if let Some(hub) = guard.hub.upgrade() {
             hub.cancel();
@@ -437,6 +460,8 @@ async fn run_partial_worker(
     let num_parts_u64 = num_output_partitions as u64;
     let mut hashes_buffer: Vec<u64> = Vec::new();
     let mut part_indices: Vec<Vec<u32>> = vec![Vec::new(); num_output_partitions];
+    let mut open_partitions = vec![true; num_output_partitions];
+    let mut open_count = num_output_partitions;
 
     while let Some(item) = stream.next().await {
         if cancelled.load(Ordering::Acquire) {
@@ -501,16 +526,8 @@ async fn run_partial_worker(
             }
         }
 
-        let mut any_open = false;
         for p in 0..num_output_partitions {
-            if part_indices[p].is_empty() {
-                if !senders[p].is_closed() {
-                    any_open = true;
-                }
-                continue;
-            }
-
-            if senders[p].is_closed() {
+            if part_indices[p].is_empty() || !open_partitions[p] {
                 continue;
             }
 
@@ -532,18 +549,14 @@ async fn run_partial_worker(
 
             let chunk_bytes = sub_batch.get_array_memory_size();
 
-            let try_reserve = queue_reservations[p].lock().try_grow(chunk_bytes);
-            match try_reserve {
-                Ok(()) => {
-                    let accounted = AccountedChunk::new(
-                        sub_batch,
-                        chunk_bytes,
-                        Arc::clone(&queue_reservations[p]),
-                    );
-                    if senders[p].send(Ok(QueuedChunk::Memory(accounted))).is_ok() {
-                        any_open = true;
-                    }
-                }
+            // Acquire reservation outside any await point.
+            let try_reserve = queue_reservation.lock().try_grow(chunk_bytes);
+            let chunk = match try_reserve {
+                Ok(()) => QueuedChunk::Memory(AccountedChunk::new(
+                    sub_batch,
+                    chunk_bytes,
+                    Arc::clone(&queue_reservation),
+                )),
                 Err(DataFusionError::ResourcesExhausted(err)) => {
                     if !can_spill {
                         fail_and_cancel(
@@ -556,19 +569,8 @@ async fn run_partial_worker(
                         &[sub_batch],
                         "TwoLevelMergeHubQueue",
                     ) {
-                        Ok(Some(spill_file)) => {
-                            if senders[p]
-                                .send(Ok(QueuedChunk::Spilled(spill_file)))
-                                .is_ok()
-                            {
-                                any_open = true;
-                            }
-                        }
-                        Ok(None) => {
-                            if !senders[p].is_closed() {
-                                any_open = true;
-                            }
-                        }
+                        Ok(Some(spill_file)) => QueuedChunk::Spilled(spill_file),
+                        Ok(None) => continue,
                         Err(spill_err) => {
                             fail_and_cancel(&mut completion_guard, &spill_err);
                             return;
@@ -579,10 +581,15 @@ async fn run_partial_worker(
                     fail_and_cancel(&mut completion_guard, &err);
                     return;
                 }
+            };
+
+            if senders[p].send(chunk).await.is_err() {
+                open_partitions[p] = false;
+                open_count -= 1;
             }
         }
 
-        if !any_open {
+        if open_count == 0 {
             completion_guard.completed_normally = true;
             return;
         }
@@ -602,13 +609,15 @@ fn clone_fatal_error(err: &DataFusionError) -> DataFusionError {
     }
 }
 
-/// Broadcasts a fatal Partial worker error to every Final partition channel.
-fn broadcast_error(
-    senders: &[mpsc::UnboundedSender<Result<QueuedChunk>>],
+/// Records the first fatal Partial worker error so every Final stream surfaces
+/// it instead of observing a clean EOF.
+fn record_fatal_error(
+    fatal_error: &Mutex<Option<DataFusionError>>,
     err: &DataFusionError,
 ) {
-    for tx in senders {
-        let _ = tx.send(Err(clone_fatal_error(err)));
+    let mut slot = fatal_error.lock();
+    if slot.is_none() {
+        *slot = Some(clone_fatal_error(err));
     }
 }
 
@@ -658,7 +667,8 @@ pub(crate) struct TwoLevelFinalHashAggregateStream {
     hub_spill_manager: SpillManager,
     reservation: MemoryReservation,
     can_spill: bool,
-    rx: mpsc::UnboundedReceiver<Result<QueuedChunk>>,
+    rx: DistributionReceiver<QueuedChunk>,
+    fatal_error: Arc<Mutex<Option<DataFusionError>>>,
     /// Keeps the hub alive during execution and cancels/detaches it on early
     /// consumer drop.
     cancel_guard: ConsumerCancelGuard,
@@ -726,6 +736,7 @@ impl TwoLevelFinalHashAggregateStream {
         let baseline_metrics = BaselineMetrics::new(&final_agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&final_agg.metrics, partition);
         let hub_spill_manager = hub.spill_manager(partition);
+        let fatal_error = hub.fatal_error();
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
         let reservation = MemoryConsumer::new(format!(
             "TwoLevelFinalHashAggregateStream[{partition}]"
@@ -751,6 +762,7 @@ impl TwoLevelFinalHashAggregateStream {
             reservation,
             can_spill,
             rx,
+            fatal_error,
             cancel_guard,
         })
     }
@@ -818,8 +830,11 @@ impl TwoLevelFinalHashAggregateStream {
             let mut spill_context = self.new_spill_context()?;
             let mut received_any_rows = false;
 
-            while let Some(chunk_res) = self.rx.recv().await {
-                match chunk_res? {
+            while let Some(chunk) = self.rx.recv().await {
+                if let Some(err) = self.fatal_error.lock().as_ref() {
+                    return Err(clone_fatal_error(err));
+                }
+                match chunk {
                     QueuedChunk::Memory(mut accounted) => {
                         let batch = accounted.take_batch();
                         accounted.release();
@@ -848,6 +863,10 @@ impl TwoLevelFinalHashAggregateStream {
                         }
                     }
                 }
+            }
+
+            if let Some(err) = self.fatal_error.lock().as_ref() {
+                return Err(clone_fatal_error(err));
             }
 
             if !received_any_rows {
