@@ -525,18 +525,28 @@ impl ColumnHashTable {
         *self = Self::TwoLevel { buckets, len };
     }
 
-    /// Retains only entries satisfying `f`, updating the tracked entry count in
-    /// two-level mode.
-    fn retain(&mut self, mut f: impl FnMut(&mut (u64, GroupIndexView)) -> bool) {
+    /// Retains only entries satisfying `f`, updating the tracked entry count
+    /// and refreshing `map_size` to the exact post-retention allocation size.
+    fn retain(
+        &mut self,
+        map_size: &mut usize,
+        mut f: impl FnMut(&mut (u64, GroupIndexView)) -> bool,
+    ) {
         match self {
-            Self::Single(table) => table.retain(f),
+            Self::Single(table) => {
+                table.retain(f);
+                *map_size = table.allocation_size();
+            }
             Self::TwoLevel { buckets, len } => {
                 let mut kept = 0usize;
+                let mut total = size_of::<[ColumnRadixBucket; NUM_BUCKETS]>();
                 for bucket in buckets.iter_mut() {
                     bucket.retain(&mut f);
                     kept += bucket.len;
+                    total += bucket.allocation_size();
                 }
                 *len = kept;
+                *map_size = total;
             }
         }
     }
@@ -1756,7 +1766,8 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                     .collect::<Vec<_>>();
                 let mut next_new_list_offset = 0;
 
-                self.map.retain(|(_exist_hash, group_idx_view)| {
+                self.map
+                    .retain(&mut self.map_size, |(_exist_hash, group_idx_view)| {
                     // In non-streaming case, we need to check if the `group index view`
                     // is `inlined` or `non-inlined`
                     if !STREAMING && group_idx_view.is_non_inlined() {
@@ -3480,8 +3491,9 @@ mod tests {
         }
         assert_eq!(map_size, table.exact_allocation_size());
 
-        // Retain a small subset and shrink_to_fit.
-        table.retain(|(_, view)| view.0 < 128);
+        // Retain a small subset and verify map_size is refreshed immediately.
+        table.retain(&mut map_size, |(_, view)| view.0 < 128);
+        assert_eq!(map_size, table.exact_allocation_size());
         table.shrink_to_fit(&mut map_size);
         assert!(table.is_two_level());
         assert_eq!(map_size, table.exact_allocation_size());
@@ -3494,5 +3506,46 @@ mod tests {
         table.clear_shrink(0, &mut map_size);
         assert_eq!(map_size, 0);
         assert_eq!(map_size, table.exact_allocation_size());
+    }
+
+    #[test]
+    fn test_group_values_column_two_level_emit_first_tracks_map_size() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut gv = GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap();
+
+        let initial_groups = super::TWO_LEVEL_THRESHOLD + 2_048;
+        let col_a: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            0..initial_groups as i64,
+        ));
+        let col_b: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..initial_groups as i64).map(|x| x * 3 + 1),
+        ));
+        let mut group_indices = Vec::new();
+        gv.intern(&[col_a, col_b], &mut group_indices).unwrap();
+
+        assert!(gv.map.is_two_level());
+        assert_eq!(gv.map_size, gv.map.exact_allocation_size());
+
+        // Emit a large prefix so surviving buckets rebuild smaller allocations.
+        let emit_n = super::TWO_LEVEL_THRESHOLD;
+        let emitted = gv.emit(EmitTo::First(emit_n)).unwrap();
+        assert_eq!(emitted[0].len(), emit_n);
+        assert!(gv.map.is_two_level());
+        assert_eq!(gv.map_size, gv.map.exact_allocation_size());
+
+        // Insert enough new groups to grow surviving buckets and verify map_size
+        // stays exact without any drift.
+        let grow_start = initial_groups as i64;
+        let grow_end = grow_start + 8_192;
+        let col_a2: ArrayRef = Arc::new(Int64Array::from_iter_values(grow_start..grow_end));
+        let col_b2: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (grow_start..grow_end).map(|x| x * 3 + 1),
+        ));
+        gv.intern(&[col_a2, col_b2], &mut group_indices).unwrap();
+        assert!(gv.map.is_two_level());
+        assert_eq!(gv.map_size, gv.map.exact_allocation_size());
     }
 }
