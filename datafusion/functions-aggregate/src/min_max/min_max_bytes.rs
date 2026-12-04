@@ -186,92 +186,122 @@ impl GroupsAccumulator for MinMaxBytesAccumulator {
             a > b
         }
 
-        fn str_to_bytes<'a>(
-            it: impl Iterator<Item = Option<&'a str>>,
-        ) -> impl Iterator<Item = Option<&'a [u8]>> {
-            it.map(|s| s.map(|s| s.as_bytes()))
-        }
-
         match (self.is_min, &self.inner.data_type) {
             // Utf8/LargeUtf8/Utf8View Min
-            (true, &DataType::Utf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i32>().iter()),
-                group_indices,
-                total_num_groups,
-                string_min,
-            ),
-            (true, &DataType::LargeUtf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i64>().iter()),
-                group_indices,
-                total_num_groups,
-                string_min,
-            ),
-            (true, &DataType::Utf8View) => self.inner.update_batch(
-                str_to_bytes(array.as_string_view().iter()),
-                group_indices,
-                total_num_groups,
-                string_min,
-            ),
+            (true, &DataType::Utf8) => {
+                let arr = array.as_string::<i32>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i).as_bytes()),
+                    group_indices,
+                    total_num_groups,
+                    string_min,
+                )
+            }
+            (true, &DataType::LargeUtf8) => {
+                let arr = array.as_string::<i64>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i).as_bytes()),
+                    group_indices,
+                    total_num_groups,
+                    string_min,
+                )
+            }
+            (true, &DataType::Utf8View) => {
+                let arr = array.as_string_view();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i).as_bytes()),
+                    group_indices,
+                    total_num_groups,
+                    string_min,
+                )
+            }
 
             // Utf8/LargeUtf8/Utf8View Max
-            (false, &DataType::Utf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i32>().iter()),
-                group_indices,
-                total_num_groups,
-                string_max,
-            ),
-            (false, &DataType::LargeUtf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i64>().iter()),
-                group_indices,
-                total_num_groups,
-                string_max,
-            ),
-            (false, &DataType::Utf8View) => self.inner.update_batch(
-                str_to_bytes(array.as_string_view().iter()),
-                group_indices,
-                total_num_groups,
-                string_max,
-            ),
+            (false, &DataType::Utf8) => {
+                let arr = array.as_string::<i32>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i).as_bytes()),
+                    group_indices,
+                    total_num_groups,
+                    string_max,
+                )
+            }
+            (false, &DataType::LargeUtf8) => {
+                let arr = array.as_string::<i64>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i).as_bytes()),
+                    group_indices,
+                    total_num_groups,
+                    string_max,
+                )
+            }
+            (false, &DataType::Utf8View) => {
+                let arr = array.as_string_view();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i).as_bytes()),
+                    group_indices,
+                    total_num_groups,
+                    string_max,
+                )
+            }
 
             // Binary/LargeBinary/BinaryView Min
-            (true, &DataType::Binary) => self.inner.update_batch(
-                array.as_binary::<i32>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_min,
-            ),
-            (true, &DataType::LargeBinary) => self.inner.update_batch(
-                array.as_binary::<i64>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_min,
-            ),
-            (true, &DataType::BinaryView) => self.inner.update_batch(
-                array.as_binary_view().iter(),
-                group_indices,
-                total_num_groups,
-                binary_min,
-            ),
+            (true, &DataType::Binary) => {
+                let arr = array.as_binary::<i32>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                    group_indices,
+                    total_num_groups,
+                    binary_min,
+                )
+            }
+            (true, &DataType::LargeBinary) => {
+                let arr = array.as_binary::<i64>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                    group_indices,
+                    total_num_groups,
+                    binary_min,
+                )
+            }
+            (true, &DataType::BinaryView) => {
+                let arr = array.as_binary_view();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                    group_indices,
+                    total_num_groups,
+                    binary_min,
+                )
+            }
 
             // Binary/LargeBinary/BinaryView Max
-            (false, &DataType::Binary) => self.inner.update_batch(
-                array.as_binary::<i32>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_max,
-            ),
-            (false, &DataType::LargeBinary) => self.inner.update_batch(
-                array.as_binary::<i64>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_max,
-            ),
-            (false, &DataType::BinaryView) => self.inner.update_batch(
-                array.as_binary_view().iter(),
-                group_indices,
-                total_num_groups,
-                binary_max,
-            ),
+            (false, &DataType::Binary) => {
+                let arr = array.as_binary::<i32>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                    group_indices,
+                    total_num_groups,
+                    binary_max,
+                )
+            }
+            (false, &DataType::LargeBinary) => {
+                let arr = array.as_binary::<i64>();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                    group_indices,
+                    total_num_groups,
+                    binary_max,
+                )
+            }
+            (false, &DataType::BinaryView) => {
+                let arr = array.as_binary_view();
+                self.inner.update_batch(
+                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                    group_indices,
+                    total_num_groups,
+                    binary_max,
+                )
+            }
 
             _ => internal_err!(
                 "Unexpected combination for MinMaxBytesAccumulator: ({:?}, {:?})",
@@ -396,6 +426,10 @@ fn capacity_to_view_block_size(data_capacity: usize) -> u32 {
 /// construction becomes more complex.
 ///
 /// See discussion on <https://github.com/apache/datafusion/issues/6906>
+/// Sentinel stored in [`MinMaxBytesState::batch_winners`] indicating that a
+/// group has no winning candidate in the current batch.
+const NO_BATCH_WINNER: usize = usize::MAX;
+
 #[derive(Debug)]
 struct MinMaxBytesState {
     /// The minimum/maximum value for each group
@@ -406,6 +440,13 @@ struct MinMaxBytesState {
     total_data_bytes: usize,
     /// The retained inner vector capacities, cached to keep `size()` O(1).
     total_data_capacity: usize,
+    /// Reusable per-group scratch slot recording the winning row index in the
+    /// active batch (`NO_BATCH_WINNER` between batches) so each group's batch
+    /// winner is copied at most once without per-batch `HashMap` allocations.
+    batch_winners: Vec<usize>,
+    /// Reusable list of group indices that gained a batch winner in the active
+    /// batch, enabling O(touched) commit and reset.
+    touched_groups: Vec<usize>,
 }
 
 /// Implement the MinMaxBytesAccumulator with a comparison function
@@ -421,59 +462,67 @@ impl MinMaxBytesState {
             data_type,
             total_data_bytes: 0,
             total_data_capacity: 0,
-        }
-    }
-
-    /// Set the specified group to the given value, updating memory usage appropriately
-    #[cfg(test)]
-    fn set_value(&mut self, group_index: usize, new_val: &[u8]) {
-        match self.min_max[group_index].as_mut() {
-            None => {
-                let value = new_val.to_vec();
-                self.total_data_capacity += value.capacity();
-                self.min_max[group_index] = Some(value);
-                self.total_data_bytes += new_val.len();
-            }
-            Some(existing_val) => {
-                // Copy data over to avoid re-allocating
-                self.total_data_bytes -= existing_val.len();
-                self.total_data_bytes += new_val.len();
-                self.total_data_capacity -= existing_val.capacity();
-                existing_val.clear();
-                existing_val.extend_from_slice(new_val);
-                self.total_data_capacity += existing_val.capacity();
-            }
+            batch_winners: vec![],
+            touched_groups: vec![],
         }
     }
 
     /// Updates the min/max values for the given byte/string values in place.
     ///
     /// `cmp` is called as `cmp(new_val, existing_val)` and returns `true` when
-    /// `new_val` should replace `existing_val`. Updates `self.min_max` directly
-    /// without allocating a per-batch hash map, reusing existing `Vec<u8>`
-    /// capacity on replacement.
+    /// `new_val` should replace `existing_val`. Selects at most one winning row
+    /// per group using reusable scratch vectors (zero per-batch `HashMap` or
+    /// heap allocation once warmed) and copies each group's batch winner at
+    /// most once, reusing existing `Vec<u8>` capacity on replacement.
     ///
     /// # Errors
     ///
     /// Currently infallible; returns `Result<()>` to match the accumulator
     /// trait signature.
-    fn update_batch<'a, F, I>(
+    fn update_batch<'a, F, G>(
         &mut self,
-        iter: I,
+        get_value: G,
         group_indices: &[usize],
         total_num_groups: usize,
         mut cmp: F,
     ) -> Result<()>
     where
-        F: FnMut(&[u8], &[u8]) -> bool + Send + Sync,
-        I: IntoIterator<Item = Option<&'a [u8]>>,
+        F: FnMut(&[u8], &[u8]) -> bool,
+        G: Fn(usize) -> Option<&'a [u8]>,
     {
         self.min_max.resize(total_num_groups, None);
+        self.batch_winners.resize(total_num_groups, NO_BATCH_WINNER);
+        self.touched_groups.clear();
 
-        for (new_val, &group_index) in iter.into_iter().zip(group_indices.iter()) {
-            let Some(new_val) = new_val else {
+        for (row_idx, &group_index) in group_indices.iter().enumerate() {
+            let Some(new_val) = get_value(row_idx) else {
                 continue; // skip nulls
             };
+
+            let winner_row = self.batch_winners[group_index];
+            if winner_row == NO_BATCH_WINNER {
+                let should_update = match self.min_max[group_index].as_deref() {
+                    None => true,
+                    Some(existing_val) => cmp(new_val, existing_val),
+                };
+                if should_update {
+                    self.batch_winners[group_index] = row_idx;
+                    self.touched_groups.push(group_index);
+                }
+            } else {
+                let current_best = get_value(winner_row)
+                    .expect("recorded batch winner row must be non-null");
+                if cmp(new_val, current_best) {
+                    self.batch_winners[group_index] = row_idx;
+                }
+            }
+        }
+
+        for group_index in self.touched_groups.drain(..) {
+            let winner_row =
+                std::mem::replace(&mut self.batch_winners[group_index], NO_BATCH_WINNER);
+            let new_val = get_value(winner_row)
+                .expect("recorded batch winner row must be non-null");
 
             match self.min_max[group_index].as_mut() {
                 None => {
@@ -483,14 +532,12 @@ impl MinMaxBytesState {
                     self.min_max[group_index] = Some(value);
                 }
                 Some(existing_val) => {
-                    if cmp(new_val, existing_val) {
-                        self.total_data_bytes -= existing_val.len();
-                        self.total_data_bytes += new_val.len();
-                        self.total_data_capacity -= existing_val.capacity();
-                        existing_val.clear();
-                        existing_val.extend_from_slice(new_val);
-                        self.total_data_capacity += existing_val.capacity();
-                    }
+                    self.total_data_bytes -= existing_val.len();
+                    self.total_data_bytes += new_val.len();
+                    self.total_data_capacity -= existing_val.capacity();
+                    existing_val.clear();
+                    existing_val.extend_from_slice(new_val);
+                    self.total_data_capacity += existing_val.capacity();
                 }
             }
         }
@@ -508,6 +555,8 @@ impl MinMaxBytesState {
         match emit_to {
             EmitTo::All => {
                 self.total_data_capacity = 0;
+                self.batch_winners = Vec::new();
+                self.touched_groups = Vec::new();
                 (
                     std::mem::take(&mut self.total_data_bytes), // reset total bytes and min_max
                     std::mem::take(&mut self.min_max),
@@ -515,6 +564,7 @@ impl MinMaxBytesState {
             }
             EmitTo::First(n) => {
                 let first_min_maxes = split_vec_min_alloc(&mut self.min_max, n);
+                self.batch_winners.truncate(self.min_max.len());
                 let (first_data_bytes, first_data_capacity) = first_min_maxes
                     .iter()
                     .flatten()
@@ -531,7 +581,10 @@ impl MinMaxBytesState {
     fn size(&self) -> usize {
         // Only retained heap allocations: the outer slots already include the
         // inline Option<Vec<u8>> descriptors.
-        self.total_data_capacity + self.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+        self.total_data_capacity
+            + self.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+            + self.batch_winners.capacity() * size_of::<usize>()
+            + self.touched_groups.capacity() * size_of::<usize>()
     }
 }
 
@@ -542,6 +595,8 @@ mod tests {
 
     fn expected_size(state: &MinMaxBytesState) -> usize {
         state.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+            + state.batch_winners.capacity() * size_of::<usize>()
+            + state.touched_groups.capacity() * size_of::<usize>()
             + state
                 .min_max
                 .iter()
@@ -555,21 +610,26 @@ mod tests {
         let mut state = MinMaxBytesState::new(DataType::Binary);
         assert_eq!(state.size(), 0);
 
-        state.min_max = Vec::with_capacity(16);
+        let long_z = [b'z'; 128];
+        let batch1: [Option<&[u8]>; 5] = [
+            Some(b"a"),
+            Some(&long_z),
+            Some(b"b"),
+            Some(b"c"),
+            Some(b"d"),
+        ];
+        // MAX: group 0 grows from "a" -> [b'z'; 128] (coalesced in batch1).
+        state.update_batch(|i| batch1[i], &[0, 0, 1, 2, 3], 4, |a, b| a > b)?;
+        assert_eq!(state.min_max[0].as_deref(), Some(long_z.as_slice()));
+        assert_eq!(state.total_data_bytes, 128 + 3);
         assert_eq!(state.size(), expected_size(&state));
-        state.min_max.resize(4, None);
-        assert_eq!(state.size(), expected_size(&state));
+        let size_before_shorter_replacement = state.size();
 
-        state.set_value(0, b"a");
-        state.set_value(0, &[b'z'; 128]);
-        state.set_value(1, b"b");
-        state.set_value(2, b"c");
-        state.set_value(3, b"d");
-        assert_eq!(state.size(), expected_size(&state));
-        let size_before_replacement = state.size();
-
-        state.set_value(0, b"x");
-        assert_eq!(state.size(), size_before_replacement);
+        // Shorter replacement via production `update_batch` (MIN: "x" < "zzz...")
+        // reuses retained Vec capacity without shrinking it.
+        let batch2: [Option<&[u8]>; 1] = [Some(b"x")];
+        state.update_batch(|i| batch2[i], &[0], 4, |a, b| a < b)?;
+        assert_eq!(state.size(), size_before_shorter_replacement);
         assert!(state.min_max[0].as_ref().unwrap().capacity() >= 128);
         assert_eq!(state.total_data_bytes, 4);
         assert_eq!(state.size(), expected_size(&state));
@@ -593,9 +653,64 @@ mod tests {
         assert_eq!(state.size(), 0);
         assert_eq!(state.total_data_bytes, 0);
 
-        state.update_batch([Some(b"x".as_slice())], &[0], 1, |a, b| a < b)?;
+        let batch3: [Option<&[u8]>; 1] = [Some(b"x")];
+        state.update_batch(|i| batch3[i], &[0], 1, |a, b| a < b)?;
         assert_eq!(state.min_max[0].as_deref(), Some(b"x".as_slice()));
         assert_eq!(state.total_data_bytes, 1);
+        assert_eq!(state.size(), expected_size(&state));
+        Ok(())
+    }
+
+    #[test]
+    fn monotonic_increasing_values_coalesce_and_account_size() -> Result<()> {
+        let mut state = MinMaxBytesState::new(DataType::Utf8);
+
+        // 1,000 monotonically increasing 1 KiB strings across 2 interleaved groups:
+        // each group's batch winner is copied at most once.
+        let n = 1_000usize;
+        let payload = "x".repeat(1024);
+        let strings: Vec<String> = (0..n).map(|i| format!("{i:06}_{payload}")).collect();
+        let group_indices: Vec<usize> = (0..n).map(|i| i % 2).collect();
+
+        state.update_batch(|i| Some(strings[i].as_bytes()), &group_indices, 2, |a, b| {
+            a > b
+        })?;
+        assert_eq!(state.min_max[0].as_deref(), Some(strings[n - 2].as_bytes()));
+        assert_eq!(state.min_max[1].as_deref(), Some(strings[n - 1].as_bytes()));
+        assert_eq!(
+            state.total_data_bytes,
+            strings[n - 2].len() + strings[n - 1].len()
+        );
+        assert_eq!(state.size(), expected_size(&state));
+        assert!(state.touched_groups.is_empty());
+        assert!(state.batch_winners.iter().all(|&w| w == NO_BATCH_WINNER));
+
+        // Second warmed batch with equal-length winning values must not grow
+        // scratch vectors or inner Vec capacities.
+        let winners_cap = state.batch_winners.capacity();
+        let touched_cap = state.touched_groups.capacity();
+        let size_before = state.size();
+        let batch2_strings: Vec<String> = (n..n + 64)
+            .map(|i| format!("{i:06}_{payload}"))
+            .collect();
+        let batch2_groups: Vec<usize> = (0..64).map(|i| i % 2).collect();
+        state.update_batch(
+            |i| Some(batch2_strings[i].as_bytes()),
+            &batch2_groups,
+            2,
+            |a, b| a > b,
+        )?;
+        assert_eq!(
+            state.min_max[0].as_deref(),
+            Some(batch2_strings[62].as_bytes())
+        );
+        assert_eq!(
+            state.min_max[1].as_deref(),
+            Some(batch2_strings[63].as_bytes())
+        );
+        assert_eq!(state.batch_winners.capacity(), winners_cap);
+        assert_eq!(state.touched_groups.capacity(), touched_cap);
+        assert_eq!(state.size(), size_before);
         assert_eq!(state.size(), expected_size(&state));
         Ok(())
     }

@@ -486,6 +486,14 @@ fn prefetch_read<T>(ptr: *const T) {
 
 /// Extracts an offset-adjusted typed slice directly from a typed Arrow
 /// `PrimitiveArray` without allocating an [`ArrayData`] via `to_data()`.
+///
+/// The caller must ensure `arr.data_type()` is one of the fixed-width
+/// integer/temporal types accepted by [`PrimWidth::from_data_type`] (i.e.,
+/// validated via [`GroupValuesTwoPrimitive::supports_schema`]).
+///
+/// # Panics
+///
+/// Panics if `arr.data_type()` is not a supported fixed-width primitive type.
 fn extract_input_slice(arr: &dyn Array) -> InputSlice<'_> {
     macro_rules! as_unsigned_slice {
         ($arr:expr, $ty:ty, $u:ty, $variant:ident) => {{
@@ -547,6 +555,45 @@ fn extract_input_slice(arr: &dyn Array) -> InputSlice<'_> {
             as_unsigned_slice!(arr, DurationNanosecondType, u64, W8)
         }
         dt => unreachable!("unsupported primitive data type: {dt}"),
+    }
+}
+
+/// Probes a single-null `u64` hash table for `key`, inserting a new group index
+/// produced by `make_group_idx` only when `can_insert` is `true`.
+///
+/// Uses `entry` when insertion is allowed and spare capacity exists to avoid
+/// double probing; otherwise falls back to `find` so capped misses and
+/// duplicate hits at exact table capacity never allocate or grow the table.
+#[inline]
+fn get_or_insert_u64_limited(
+    table: &mut HashTable<(u64, usize)>,
+    hash: u64,
+    key: u64,
+    can_insert: bool,
+    make_group_idx: impl FnOnce() -> usize,
+    random_state: &RandomState,
+) -> Option<usize> {
+    if can_insert && table.len() < table.capacity() {
+        match table.entry(
+            hash,
+            |&(k, _)| k == key,
+            |&(k, _)| hash_u64(k, random_state),
+        ) {
+            HashEntry::Occupied(occ) => Some(occ.get().1),
+            HashEntry::Vacant(vac) => {
+                let idx = make_group_idx();
+                vac.insert((key, idx));
+                Some(idx)
+            }
+        }
+    } else if let Some(&(_, idx)) = table.find(hash, |&(k, _)| k == key) {
+        Some(idx)
+    } else if can_insert {
+        let idx = make_group_idx();
+        table.insert_unique(hash, (key, idx), |&(k, _)| hash_u64(k, random_state));
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -983,38 +1030,42 @@ impl GroupValues for GroupValuesTwoPrimitive {
                     (true, false) => {
                         let v0 = slice0.get(row);
                         let h = hash_u64(v0, &random_state);
-                        match self.col0_only.entry(
+                        let col0 = &mut self.col0;
+                        let col1 = &mut self.col1;
+                        get_or_insert_u64_limited(
+                            &mut self.col0_only,
                             h,
-                            |&(k, _)| k == v0,
-                            |&(k, _)| hash_u64(k, &random_state),
-                        ) {
-                            HashEntry::Occupied(occ) => occ.get().1,
-                            HashEntry::Vacant(vac) => {
-                                let idx = self.col0.len();
-                                self.col0.push_value(v0);
-                                self.col1.push_null();
-                                vac.insert((v0, idx));
+                            v0,
+                            true,
+                            || {
+                                let idx = col0.len();
+                                col0.push_value(v0);
+                                col1.push_null();
                                 idx
-                            }
-                        }
+                            },
+                            &random_state,
+                        )
+                        .expect("can_insert is true")
                     }
                     (false, true) => {
                         let v1 = slice1.get(row);
                         let h = hash_u64(v1, &random_state);
-                        match self.col1_only.entry(
+                        let col0 = &mut self.col0;
+                        let col1 = &mut self.col1;
+                        get_or_insert_u64_limited(
+                            &mut self.col1_only,
                             h,
-                            |&(k, _)| k == v1,
-                            |&(k, _)| hash_u64(k, &random_state),
-                        ) {
-                            HashEntry::Occupied(occ) => occ.get().1,
-                            HashEntry::Vacant(vac) => {
-                                let idx = self.col0.len();
-                                self.col0.push_null();
-                                self.col1.push_value(v1);
-                                vac.insert((v1, idx));
+                            v1,
+                            true,
+                            || {
+                                let idx = col0.len();
+                                col0.push_null();
+                                col1.push_value(v1);
                                 idx
-                            }
-                        }
+                            },
+                            &random_state,
+                        )
+                        .expect("can_insert is true")
                     }
                     (false, false) => {
                         if let Some(idx) = self.both_null {
@@ -1039,6 +1090,16 @@ impl GroupValues for GroupValuesTwoPrimitive {
         true
     }
 
+    /// Interns rows into existing groups or inserts new groups up to
+    /// `max_groups`, writing `usize::MAX` for skipped rows and returning `true`
+    /// if any row was skipped.
+    ///
+    /// Guarantees that capped misses and duplicate hits at exact table capacity
+    /// never allocate or grow any of the primary or single-null hash tables.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result<bool>` to satisfy [`GroupValues`].
     fn intern_limited(
         &mut self,
         cols: &[ArrayRef],
@@ -1138,46 +1199,52 @@ impl GroupValues for GroupValuesTwoPrimitive {
                     (true, false) => {
                         let v0 = slice0.get(row);
                         let h = hash_u64(v0, &random_state);
-                        match self.col0_only.entry(
+                        let can_insert = self.col0.len() < max_groups;
+                        let col0 = &mut self.col0;
+                        let col1 = &mut self.col1;
+                        match get_or_insert_u64_limited(
+                            &mut self.col0_only,
                             h,
-                            |&(k, _)| k == v0,
-                            |&(k, _)| hash_u64(k, &random_state),
+                            v0,
+                            can_insert,
+                            || {
+                                let idx = col0.len();
+                                col0.push_value(v0);
+                                col1.push_null();
+                                idx
+                            },
+                            &random_state,
                         ) {
-                            HashEntry::Occupied(occ) => occ.get().1,
-                            HashEntry::Vacant(vac) => {
-                                if self.col0.len() < max_groups {
-                                    let idx = self.col0.len();
-                                    self.col0.push_value(v0);
-                                    self.col1.push_null();
-                                    vac.insert((v0, idx));
-                                    idx
-                                } else {
-                                    skipped_any = true;
-                                    usize::MAX
-                                }
+                            Some(idx) => idx,
+                            None => {
+                                skipped_any = true;
+                                usize::MAX
                             }
                         }
                     }
                     (false, true) => {
                         let v1 = slice1.get(row);
                         let h = hash_u64(v1, &random_state);
-                        match self.col1_only.entry(
+                        let can_insert = self.col0.len() < max_groups;
+                        let col0 = &mut self.col0;
+                        let col1 = &mut self.col1;
+                        match get_or_insert_u64_limited(
+                            &mut self.col1_only,
                             h,
-                            |&(k, _)| k == v1,
-                            |&(k, _)| hash_u64(k, &random_state),
+                            v1,
+                            can_insert,
+                            || {
+                                let idx = col0.len();
+                                col0.push_null();
+                                col1.push_value(v1);
+                                idx
+                            },
+                            &random_state,
                         ) {
-                            HashEntry::Occupied(occ) => occ.get().1,
-                            HashEntry::Vacant(vac) => {
-                                if self.col0.len() < max_groups {
-                                    let idx = self.col0.len();
-                                    self.col0.push_null();
-                                    self.col1.push_value(v1);
-                                    vac.insert((v1, idx));
-                                    idx
-                                } else {
-                                    skipped_any = true;
-                                    usize::MAX
-                                }
+                            Some(idx) => idx,
+                            None => {
+                                skipped_any = true;
+                                usize::MAX
                             }
                         }
                     }
@@ -1474,5 +1541,88 @@ mod tests {
         gv.intern(&[c0, c1], &mut dup_groups).unwrap();
         assert_eq!(dup_groups, (0..n).collect::<Vec<_>>());
         assert_eq!(gv.len(), n);
+    }
+
+    #[test]
+    fn test_two_primitive_single_null_capped_and_at_capacity_no_alloc() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+
+        // 1. max_groups == 0: rejected single-null keys in both orientations must
+        //    never allocate `col0_only` or `col1_only`.
+        let mut gv = GroupValuesTwoPrimitive::new(Arc::clone(&schema));
+        let c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(2), None]));
+        let c1: ArrayRef = Arc::new(Int32Array::from(vec![None, Some(10), None, Some(20)]));
+        let mut groups = Vec::new();
+        let skipped = gv.intern_limited(&[c0, c1], &mut groups, 0).unwrap();
+        assert!(skipped);
+        assert_eq!(groups, vec![usize::MAX; 4]);
+        assert_eq!(gv.len(), 0);
+        assert_eq!(gv.col0_only.allocation_size(), 0);
+        assert_eq!(gv.col1_only.allocation_size(), 0);
+
+        // 2. Fill `col0_only` to its exact capacity, then verify duplicate hits
+        //    and capped misses do not grow `col0_only`.
+        let mut gv0 = GroupValuesTwoPrimitive::new(Arc::clone(&schema));
+        let seed_c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(0)]));
+        let seed_c1: ArrayRef = Arc::new(Int32Array::from(vec![None]));
+        gv0.intern(&[seed_c0, seed_c1], &mut groups).unwrap();
+        let cap0 = gv0.col0_only.capacity();
+        assert!(cap0 >= 1);
+        if cap0 > 1 {
+            let fill_c0: ArrayRef =
+                Arc::new(Int64Array::from_iter((1..cap0 as i64).map(Some)));
+            let fill_c1: ArrayRef = Arc::new(Int32Array::from(vec![None; cap0 - 1]));
+            gv0.intern(&[fill_c0, fill_c1], &mut groups).unwrap();
+        }
+        assert_eq!(gv0.col0_only.len(), gv0.col0_only.capacity());
+        let alloc_before = gv0.col0_only.allocation_size();
+
+        // Duplicate hits at exact capacity (both `intern` and `intern_limited`).
+        let dup_c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some((cap0 - 1) as i64)]));
+        let dup_c1: ArrayRef = Arc::new(Int32Array::from(vec![None, None]));
+        gv0.intern(&[Arc::clone(&dup_c0), Arc::clone(&dup_c1)], &mut groups)
+            .unwrap();
+        assert_eq!(groups, vec![0, cap0 - 1]);
+        assert_eq!(gv0.col0_only.allocation_size(), alloc_before);
+
+        // Capped miss + duplicate hit at exact capacity.
+        let cap_c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some(999_999)]));
+        let cap_c1: ArrayRef = Arc::new(Int32Array::from(vec![None, None]));
+        let skipped = gv0.intern_limited(&[cap_c0, cap_c1], &mut groups, cap0).unwrap();
+        assert!(skipped);
+        assert_eq!(groups, vec![0, usize::MAX]);
+        assert_eq!(gv0.col0_only.allocation_size(), alloc_before);
+
+        // 3. Same check for `col1_only` (`(None, Some(v1))`).
+        let mut gv1 = GroupValuesTwoPrimitive::new(schema);
+        let seed_c0: ArrayRef = Arc::new(Int64Array::from(vec![None]));
+        let seed_c1: ArrayRef = Arc::new(Int32Array::from(vec![Some(0)]));
+        gv1.intern(&[seed_c0, seed_c1], &mut groups).unwrap();
+        let cap1 = gv1.col1_only.capacity();
+        assert!(cap1 >= 1);
+        if cap1 > 1 {
+            let fill_c0: ArrayRef = Arc::new(Int64Array::from(vec![None; cap1 - 1]));
+            let fill_c1: ArrayRef =
+                Arc::new(Int32Array::from_iter((1..cap1 as i32).map(Some)));
+            gv1.intern(&[fill_c0, fill_c1], &mut groups).unwrap();
+        }
+        assert_eq!(gv1.col1_only.len(), gv1.col1_only.capacity());
+        let alloc_before = gv1.col1_only.allocation_size();
+
+        let dup_c0: ArrayRef = Arc::new(Int64Array::from(vec![None, None]));
+        let dup_c1: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), Some((cap1 - 1) as i32)]));
+        gv1.intern(&[dup_c0, dup_c1], &mut groups).unwrap();
+        assert_eq!(groups, vec![0, cap1 - 1]);
+        assert_eq!(gv1.col1_only.allocation_size(), alloc_before);
+
+        let cap_c0: ArrayRef = Arc::new(Int64Array::from(vec![None, None]));
+        let cap_c1: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), Some(999_999)]));
+        let skipped = gv1.intern_limited(&[cap_c0, cap_c1], &mut groups, cap1).unwrap();
+        assert!(skipped);
+        assert_eq!(groups, vec![0, usize::MAX]);
+        assert_eq!(gv1.col1_only.allocation_size(), alloc_before);
     }
 }

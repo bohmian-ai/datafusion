@@ -10,7 +10,7 @@ use arrow::array::{
     StringArrayType, StringViewArray,
 };
 use arrow::datatypes::{ArrowNativeType, DataType, Int32Type, Int64Type};
-use datafusion_common::Result;
+use datafusion_common::{Result, exec_datafusion_err};
 use datafusion_common::types::{NativeType, logical_string};
 use datafusion_expr::{
     Coercion, ColumnarValue, Documentation, EncodingPreservation, ScalarFunctionArgs,
@@ -120,33 +120,69 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
     }
 }
 
-/// Returns `true` when every string in `array` is guaranteed to be ASCII.
+/// Returns `true` when scanning `array.data_buffers()` as a whole is cheaper
+/// than inspecting only the selected rows' bytes.
 ///
-/// Checks each underlying data buffer once using `slice::is_ascii` (which uses
-/// vectorized word-at-a-time scanning) instead of per-row slice lookups, and
-/// checks inline views (`len <= 12`) directly in their `u128` representation.
-///
-/// May conservatively return `false` if an unused region of a shared data
-/// buffer (for example from a sliced `StringViewArray`) contains non-ASCII
-/// bytes; callers fall back to exact per-row UTF-8 counting in that case.
-fn string_view_is_ascii(array: &StringViewArray) -> bool {
-    if !array
-        .data_buffers()
-        .iter()
-        .all(|buf| buf.as_slice().is_ascii())
-    {
-        return false;
+/// Whole-buffer scanning is chosen when `array.len() * 64 >= total_buffer_bytes`
+/// or when `total_buffer_bytes <= selected_outlined_bytes * 2`. Tiny slices
+/// backed by huge shared buffers return `false` so ASCII classification inspects
+/// only the selected rows.
+fn should_scan_whole_buffers(array: &StringViewArray) -> bool {
+    let total_buffer_bytes: usize = array.data_buffers().iter().map(|b| b.len()).sum();
+    if total_buffer_bytes == 0 {
+        return true;
     }
-
-    // Inline ByteView layout (little-endian u128):
-    //   bytes 0..4:  length (u32, <= 12)
-    //   bytes 4..16: inline string bytes, zero-padded past `length`
-    // Checking the high bit of bytes 4..16 verifies ASCII in a single bitwise op.
-    const INLINE_ASCII_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
-    array
+    if array.len().saturating_mul(64) >= total_buffer_bytes {
+        return true;
+    }
+    let selected_outlined_bytes: usize = array
         .views()
         .iter()
-        .all(|&view| (view as u32) > 12 || (view & INLINE_ASCII_MASK) == 0)
+        .map(|&view| {
+            let len = view as u32 as usize;
+            if len > 12 { len } else { 0 }
+        })
+        .sum();
+    total_buffer_bytes <= selected_outlined_bytes.saturating_mul(2)
+}
+
+/// Returns `true` when every string in `array` is guaranteed to be ASCII.
+///
+/// For dense arrays (where [`should_scan_whole_buffers`] returns `true`), checks
+/// each underlying data buffer once using `slice::is_ascii` (vectorized
+/// word-at-a-time scanning) and checks inline views (`len <= 12`) directly in
+/// their `u128` representation. For tiny slices over large shared buffers,
+/// inspects only the selected rows' bytes to avoid scanning unreferenced buffer
+/// regions.
+///
+/// In whole-buffer mode, may conservatively return `false` if an unused region
+/// of a shared data buffer contains non-ASCII bytes; callers fall back to exact
+/// per-row UTF-8 counting in that case.
+fn string_view_is_ascii(array: &StringViewArray) -> bool {
+    if should_scan_whole_buffers(array) {
+        if !array
+            .data_buffers()
+            .iter()
+            .all(|buf| buf.as_slice().is_ascii())
+        {
+            return false;
+        }
+
+        // Inline ByteView layout (little-endian u128):
+        //   bytes 0..4:  length (u32, <= 12)
+        //   bytes 4..16: inline string bytes, zero-padded past `length`
+        // Checking the high bit of bytes 4..16 verifies ASCII in a single bitwise op.
+        const INLINE_ASCII_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
+        array
+            .views()
+            .iter()
+            .all(|&view| (view as u32) > 12 || (view & INLINE_ASCII_MASK) == 0)
+    } else {
+        (0..array.len()).all(|i| {
+            // SAFETY: `i < array.len()` and `is_valid(i)` ensures row `i` is non-null.
+            !array.is_valid(i) || unsafe { array.value_unchecked(i) }.is_ascii()
+        })
+    }
 }
 
 /// Computes `character_length` for a [`StringViewArray`].
@@ -158,39 +194,48 @@ fn string_view_is_ascii(array: &StringViewArray) -> bool {
 ///
 /// # Errors
 ///
-/// Currently infallible; returns `Result<ArrayRef>` to match the scalar
-/// function dispatch signature.
+/// Returns an execution error if any string's character count exceeds `i32::MAX`.
 fn character_length_view(array: &StringViewArray) -> Result<ArrayRef> {
     let nulls = array.nulls().cloned();
     if string_view_is_ascii(array) {
-        let values: Vec<i32> = array
-            .views()
-            .iter()
-            .map(|&view| (view as u32) as i32)
-            .collect();
+        let mut values = Vec::with_capacity(array.len());
+        for &view in array.views() {
+            let len = i32::try_from(view as u32).map_err(|_| {
+                exec_datafusion_err!(
+                    "character_length result {} exceeds Int32::MAX",
+                    view as u32
+                )
+            })?;
+            values.push(len);
+        }
         return Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
             values.into(),
             nulls,
         )));
     }
 
-    let values: Vec<i32> = (0..array.len())
-        .map(|i| {
-            if array.is_null(i) {
+    let mut values = Vec::with_capacity(array.len());
+    for i in 0..array.len() {
+        let count = if array.is_null(i) {
+            0
+        } else {
+            // SAFETY: `i < array.len()` and `i` is non-null.
+            let value = unsafe { array.value_unchecked(i) };
+            let chars = if value.is_empty() {
                 0
+            } else if value.is_ascii() {
+                value.len()
             } else {
-                // SAFETY: `i < array.len()` and `i` is non-null.
-                let value = unsafe { array.value_unchecked(i) };
-                if value.is_empty() {
-                    0
-                } else if value.is_ascii() {
-                    value.len() as i32
-                } else {
-                    value.chars().count() as i32
-                }
-            }
-        })
-        .collect();
+                value.chars().count()
+            };
+            i32::try_from(chars).map_err(|_| {
+                exec_datafusion_err!(
+                    "character_length result {chars} exceeds Int32::MAX"
+                )
+            })?
+        };
+        values.push(count);
+    }
     Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
         values.into(),
         nulls,
@@ -379,6 +424,56 @@ mod tests {
         let actual = result.as_primitive::<arrow::datatypes::Int32Type>();
         let expected = Int32Array::from(vec![Some(4), Some(1), None, Some(2)]);
         assert_eq!(actual, &expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_string_view_character_length_small_slice_large_shared_buffer() -> Result<()> {
+        use super::{character_length, should_scan_whole_buffers, string_view_is_ascii};
+        use arrow::array::{ArrayRef, AsArray, StringViewArray};
+        use std::sync::Arc;
+
+        // Build a large shared buffer (> 128 KiB) containing mostly non-ASCII
+        // outlined strings, with two ASCII outlined rows at indices 10..12.
+        let non_ascii_row = "josé_outlined_shared_buffer_payload_0123456789_abcdefghij";
+        let ascii_row_a = "ascii_outlined_slice_row_alpha_0123456789";
+        let ascii_row_b = "ascii_outlined_slice_row_beta_9876543210_xyz";
+        let mut rows: Vec<Option<&str>> = vec![Some(non_ascii_row); 2_000];
+        rows[10] = Some(ascii_row_a);
+        rows[11] = Some(ascii_row_b);
+        let full: ArrayRef = Arc::new(StringViewArray::from(rows));
+        assert!(should_scan_whole_buffers(full.as_string_view()));
+
+        // 2-row ASCII slice over the huge shared buffer: must bypass whole-buffer
+        // scanning, classify as ASCII from the 2 selected rows alone, and compute
+        // exact lengths.
+        let sliced_ascii = full.slice(10, 2);
+        let sliced_ascii_view = sliced_ascii.as_string_view();
+        assert!(!should_scan_whole_buffers(sliced_ascii_view));
+        assert!(string_view_is_ascii(sliced_ascii_view));
+        let result = character_length(&[sliced_ascii])?;
+        assert_eq!(
+            result.as_primitive::<arrow::datatypes::Int32Type>(),
+            &Int32Array::from(vec![
+                Some(ascii_row_a.len() as i32),
+                Some(ascii_row_b.len() as i32),
+            ])
+        );
+
+        // 2-row mixed slice (1 ASCII + 1 multi-byte UTF-8) over the same buffer.
+        let sliced_mixed = full.slice(11, 2);
+        let sliced_mixed_view = sliced_mixed.as_string_view();
+        assert!(!should_scan_whole_buffers(sliced_mixed_view));
+        assert!(!string_view_is_ascii(sliced_mixed_view));
+        let result = character_length(&[sliced_mixed])?;
+        assert_eq!(
+            result.as_primitive::<arrow::datatypes::Int32Type>(),
+            &Int32Array::from(vec![
+                Some(ascii_row_b.len() as i32),
+                Some(non_ascii_row.chars().count() as i32),
+            ])
+        );
 
         Ok(())
     }

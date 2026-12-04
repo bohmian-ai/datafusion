@@ -222,6 +222,10 @@ where
     ///
     /// Returns `true` if the table is in single-level mode and the caller should
     /// check [`BytesViewTable::maybe_promote`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on [`Self::Occupied`] or [`Self::MissNeedsGrow`].
     #[inline]
     fn insert_vacant(self, entry: Entry<V>) -> bool {
         match self {

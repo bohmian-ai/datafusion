@@ -959,7 +959,7 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
                 &mut opt_re,
                 limit,
                 replacement.as_str(),
-            );
+            )?;
             Ok(Arc::new(result) as ArrayRef)
         }
         _ => unreachable!(
@@ -969,24 +969,77 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
     }
 }
 
+/// Computes `base_offset + rel_offset` in `usize` and converts back to `u32`,
+/// returning `None` if the resulting buffer offset cannot be represented in an
+/// Arrow [`ByteView`].
+#[inline]
+fn checked_slice_offset(base_offset: u32, rel_offset: usize) -> Option<u32> {
+    (base_offset as usize)
+        .checked_add(rel_offset)
+        .and_then(|off| u32::try_from(off).ok())
+}
+
+/// Validates that an outlined Arrow [`ByteView`]'s byte length, buffer index,
+/// and buffer offset all fit within `u32` before calling [`make_view`].
+///
+/// # Errors
+///
+/// Returns an execution error if `byte_len`, `buffer_index`, or `offset`
+/// exceeds `u32::MAX`.
+#[inline]
+fn validate_outlined_view_bounds(
+    byte_len: usize,
+    buffer_index: usize,
+    offset: usize,
+) -> Result<(u32, u32)> {
+    if u32::try_from(byte_len).is_err() {
+        return exec_err!(
+            "regexp_replace output string length {byte_len} exceeds maximum Utf8View length ({})",
+            u32::MAX
+        );
+    }
+    let Ok(buffer_index) = u32::try_from(buffer_index) else {
+        return exec_err!(
+            "regexp_replace output buffer index {buffer_index} exceeds maximum Utf8View buffer index ({})",
+            u32::MAX
+        );
+    };
+    let Ok(offset) = u32::try_from(offset) else {
+        return exec_err!(
+            "regexp_replace output buffer offset {offset} exceeds maximum Utf8View offset ({})",
+            u32::MAX
+        );
+    };
+    Ok((buffer_index, offset))
+}
+
 /// Applies `opt_re` to a [`StringViewArray`] using zero-copy `ByteView` slicing
 /// whenever a row's replacement output is a contiguous sub-slice of the input
-/// string (including unmodified rows, prefix/suffix removals, and capture-group
-/// extractions such as URL host extraction).
+/// string whose adjusted offset fits in `u32` (including unmodified rows,
+/// prefix/suffix removals, and capture-group extractions such as URL host
+/// extraction).
 ///
-/// Any output longer than 12 bytes that is not a contiguous slice of the input
-/// is appended to newly allocated 2 MiB output buffers. Null bitmaps are
-/// preserved directly from the input array.
+/// Any output longer than 12 bytes that is not a representable contiguous slice
+/// of the input is appended to newly allocated 2 MiB output buffers. When no
+/// input buffers are referenced by any output view, the input buffer prefix is
+/// dropped and generated views' `buffer_index` values are rebased to `0..`.
+/// Null bitmaps are preserved directly from the input array.
+///
+/// # Errors
+///
+/// Returns an execution error if an outlined replacement result's byte length,
+/// output buffer index, or buffer offset exceeds `u32::MAX`.
 fn regexp_replace_string_view_zero_copy(
     string_view_array: &StringViewArray,
     opt_re: &mut OptimizedRegex,
     limit: usize,
     replacement: &str,
-) -> StringViewArray {
+) -> Result<StringViewArray> {
     const OUT_BLOCK_SIZE: usize = 2 * 1024 * 1024;
 
     let input_views = string_view_array.views();
     let input_buffers = string_view_array.data_buffers();
+    let input_buf_count = input_buffers.len();
     let mut out_buffers: Vec<Buffer> = input_buffers.to_vec();
     let mut in_progress: Vec<u8> = Vec::new();
     let mut out_views: Vec<u128> = Vec::with_capacity(string_view_array.len());
@@ -1014,25 +1067,40 @@ fn regexp_replace_string_view_zero_copy(
         let res_start = res_bytes.as_ptr() as usize;
         let res_end = res_start + res_len;
 
+        let mut zero_copied = false;
         if res_start >= val_start && res_end <= val_end {
             // `result` is a contiguous UTF-8 slice of `val`. Since `res_len > 12`,
             // `val.len() > 12`, so `input_views[i]` is an outlined view pointing
             // into `input_buffers[input_bv.buffer_index]`.
             let input_bv = ByteView::from(input_views[i]);
-            let rel_offset = (res_start - val_start) as u32;
-            let new_offset = input_bv.offset + rel_offset;
-            out_views.push(make_view(res_bytes, input_bv.buffer_index, new_offset));
-            referenced_input_buffers = true;
-        } else {
-            if in_progress.len() + res_len > OUT_BLOCK_SIZE {
+            let rel_offset = res_start - val_start;
+            if let Some(new_offset) = checked_slice_offset(input_bv.offset, rel_offset) {
+                // `res_len <= val.len() <= u32::MAX` because `val` came from a valid
+                // `StringViewArray`, and `new_offset` is checked to fit in `u32`.
+                out_views.push(make_view(res_bytes, input_bv.buffer_index, new_offset));
+                referenced_input_buffers = true;
+                zero_copied = true;
+            }
+        }
+
+        if !zero_copied {
+            if !in_progress.is_empty()
+                && in_progress
+                    .len()
+                    .checked_add(res_len)
+                    .is_none_or(|n| n > OUT_BLOCK_SIZE)
+            {
                 let flushed = std::mem::replace(
                     &mut in_progress,
                     Vec::with_capacity(OUT_BLOCK_SIZE.max(res_len)),
                 );
                 out_buffers.push(Buffer::from_vec(flushed));
             }
-            let buffer_index = out_buffers.len() as u32;
-            let offset = in_progress.len() as u32;
+            let (buffer_index, offset) = validate_outlined_view_bounds(
+                res_len,
+                out_buffers.len(),
+                in_progress.len(),
+            )?;
             in_progress.extend_from_slice(res_bytes);
             out_views.push(make_view(res_bytes, buffer_index, offset));
         }
@@ -1041,21 +1109,37 @@ fn regexp_replace_string_view_zero_copy(
     if !in_progress.is_empty() {
         out_buffers.push(Buffer::from_vec(in_progress));
     }
-    if !referenced_input_buffers && out_buffers.len() == input_buffers.len() {
-        out_buffers.clear();
+    if !referenced_input_buffers && input_buf_count > 0 {
+        out_buffers.drain(..input_buf_count);
+        if !out_buffers.is_empty() {
+            // `input_buf_count` is guaranteed to fit in `u32` because every
+            // generated view validated `out_buffers.len() <= u32::MAX`.
+            let shift = input_buf_count as u32;
+            for view in &mut out_views {
+                let mut bv = ByteView::from(*view);
+                if bv.length > 12 {
+                    bv.buffer_index -= shift;
+                    *view = bv.into();
+                }
+            }
+        }
     }
 
     let nulls = string_view_array.nulls().cloned();
     // SAFETY: Every view is either masked by `nulls`, an inline UTF-8 view
     // (`<= 12` bytes), a valid UTF-8 sub-slice of an input `StringViewArray`
-    // buffer, or a valid UTF-8 slice appended to `out_buffers`.
-    unsafe {
+    // buffer with a checked `u32` offset, or a valid UTF-8 slice appended to
+    // `out_buffers` with `len`, `buffer_index`, and `offset` validated to fit
+    // in `u32`. When unreferenced input buffers are drained, every outlined
+    // view is a generated view whose `buffer_index >= input_buf_count`, so
+    // subtracting `input_buf_count` yields an in-bounds index into `out_buffers`.
+    Ok(unsafe {
         StringViewArray::new_unchecked(
             ScalarBuffer::from(out_views),
             out_buffers.into(),
             nulls,
         )
-    }
+    })
 }
 
 /// Determine which implementation of the regexp_replace to use based
@@ -1597,7 +1681,14 @@ mod tests {
             view_array.data_buffers().len()
         );
 
-        // 2. General multi-match replacement ('g') -> falls back to buffered output.
+        // 2. General multi-match replacement ('g') where every outlined string is
+        //    regenerated -> falls back to buffered output and drops unreferenced
+        //    input buffers.
+        let input_buf_ptrs: Vec<*const u8> = view_array
+            .data_buffers()
+            .iter()
+            .map(|b| b.as_ptr())
+            .collect();
         let replaced = regexp_replace_static_pattern_replace::<i32>(&[
             Arc::new(view_array),
             Arc::new(StringArray::from(vec!["_"])),
@@ -1605,8 +1696,10 @@ mod tests {
             Arc::new(StringArray::from(vec!["g"])),
         ])
         .unwrap();
+        let replaced_view = replaced.as_string_view();
+        replaced_view.to_data().validate_full().unwrap();
         assert_eq!(
-            replaced.as_string_view(),
+            replaced_view,
             &StringViewArray::from(vec![
                 Some("prefix--long--outlined--string--value--12345"),
                 Some("prefix--short"),
@@ -1614,5 +1707,79 @@ mod tests {
                 None,
             ])
         );
+        // No input buffers should be retained when all outlined rows were regenerated.
+        assert_eq!(replaced_view.data_buffers().len(), 1);
+        for out_buf in replaced_view.data_buffers().iter() {
+            assert!(!input_buf_ptrs.contains(&out_buf.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn test_utf8view_checked_slice_offset_and_view_bounds() {
+        // Below, at, and above u32::MAX for zero-copy slice offset arithmetic.
+        assert_eq!(checked_slice_offset(10, 5), Some(15));
+        assert_eq!(checked_slice_offset(u32::MAX - 4, 4), Some(u32::MAX));
+        assert_eq!(checked_slice_offset(u32::MAX - 4, 5), None);
+        assert_eq!(checked_slice_offset(u32::MAX, 0), Some(u32::MAX));
+        assert_eq!(checked_slice_offset(u32::MAX, 1), None);
+        assert_eq!(checked_slice_offset(1, usize::MAX), None);
+
+        // Checked outlined view bounds: valid boundary values succeed.
+        assert_eq!(
+            validate_outlined_view_bounds(u32::MAX as usize, u32::MAX as usize, u32::MAX as usize)
+                .unwrap(),
+            (u32::MAX, u32::MAX)
+        );
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let over = (u32::MAX as usize) + 1;
+            assert!(validate_outlined_view_bounds(over, 0, 0).is_err());
+            assert!(validate_outlined_view_bounds(16, over, 0).is_err());
+            assert!(validate_outlined_view_bounds(16, 0, over).is_err());
+        }
+    }
+
+    #[test]
+    fn test_utf8view_mixed_borrowed_and_generated_across_flush_and_drop() {
+        // Mix rows that stay borrowed from input buffers with rows that regenerate
+        // large outputs forcing an output-buffer flush (> 2 MiB), plus UTF-8
+        // outputs around the 12-byte inline boundary.
+        let large_a = format!("replace_{}", "a".repeat(1_200_000));
+        let large_b = format!("replace_{}", "b".repeat(1_200_000));
+        let borrowed = "keep_borrowed_outlined_value_without_match";
+        let boundary_utf8_inline = "café_123456"; // 12 bytes UTF-8
+        let boundary_utf8_outlined = "replace_café_12345"; // > 12 bytes UTF-8
+
+        let input = StringViewArray::from(vec![
+            Some(large_a.as_str()),
+            Some(borrowed),
+            Some(large_b.as_str()),
+            Some(boundary_utf8_inline),
+            Some(boundary_utf8_outlined),
+            None,
+        ]);
+        let input_buf_count = input.data_buffers().len();
+        let input_first_ptr = input.data_buffers()[0].as_ptr();
+
+        let result = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(input),
+            Arc::new(StringArray::from(vec!["^replace_"])),
+            Arc::new(StringArray::from(vec!["UPDATED_"])),
+        ])
+        .unwrap();
+        // Input array is dropped; output must remain valid and readable.
+        let out_view = result.as_string_view();
+        out_view.to_data().validate_full().unwrap();
+
+        // Both the borrowed input buffer and >= 2 flushed generated buffers exist.
+        assert!(out_view.data_buffers().len() >= input_buf_count + 2);
+        assert_eq!(out_view.data_buffers()[0].as_ptr(), input_first_ptr);
+        assert_eq!(out_view.value(0), format!("UPDATED_{}", "a".repeat(1_200_000)));
+        assert_eq!(out_view.value(1), borrowed);
+        assert_eq!(out_view.value(2), format!("UPDATED_{}", "b".repeat(1_200_000)));
+        assert_eq!(out_view.value(3), boundary_utf8_inline);
+        assert_eq!(out_view.value(4), "UPDATED_café_12345");
+        assert!(out_view.is_null(5));
     }
 }
