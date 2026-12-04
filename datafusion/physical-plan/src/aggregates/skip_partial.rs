@@ -14,6 +14,11 @@ const ADAPTIVE_L2_GROUPS_THRESHOLD: usize = 65_536;
 /// cache and require stronger reduction to justify partial hashing.
 const ADAPTIVE_L3_GROUPS_THRESHOLD: usize = 262_144;
 
+/// Group count above which per-partition partial-aggregation hash tables are
+/// deeply DRAM-bound (for example multi-million-entry string maps across many
+/// partitions) and only very strong reduction justifies partial hashing.
+const ADAPTIVE_DRAM_GROUPS_THRESHOLD: usize = 524_288;
+
 /// Minimum rows in a batch before marginal new-group rate is sampled for
 /// regime-shift detection.
 const ADAPTIVE_MIN_MARGINAL_BATCH_ROWS: usize = 4_096;
@@ -93,12 +98,15 @@ impl SkipAggregationProbe {
     /// number of distinct groups.
     ///
     /// Below [`ADAPTIVE_L2_GROUPS_THRESHOLD`], the configured threshold is used
-    /// verbatim. Above L2/L3 cache sizes, partial hashing pays cache-miss and
-    /// memory-growth penalties, so a progressively tighter reduction ratio is
-    /// required to keep partial aggregation enabled.
+    /// verbatim. Above L2, L3, and DRAM-bound group counts, partial hashing
+    /// pays severe cache-miss, rehash, and string-copy penalties, so a
+    /// progressively tighter reduction ratio is required to keep partial
+    /// aggregation enabled.
     fn effective_ratio_threshold(&self, num_groups: usize) -> f64 {
-        if num_groups >= ADAPTIVE_L3_GROUPS_THRESHOLD {
-            self.probe_ratio_threshold * 0.6
+        if num_groups >= ADAPTIVE_DRAM_GROUPS_THRESHOLD {
+            self.probe_ratio_threshold * 0.3
+        } else if num_groups >= ADAPTIVE_L3_GROUPS_THRESHOLD {
+            self.probe_ratio_threshold * 0.5
         } else if num_groups >= ADAPTIVE_L2_GROUPS_THRESHOLD {
             self.probe_ratio_threshold * 0.8
         } else {
@@ -132,7 +140,7 @@ impl SkipAggregationProbe {
             {
                 let delta_groups = num_groups.saturating_sub(prev_groups);
                 let marginal_ratio = delta_groups as f64 / input_rows as f64;
-                if marginal_ratio > self.probe_ratio_threshold {
+                if marginal_ratio > effective_threshold {
                     self.consecutive_high_marginal_batches =
                         self.consecutive_high_marginal_batches.saturating_add(1);
                 } else {
@@ -381,6 +389,27 @@ mod tests {
         assert!(
             probe.should_skip(),
             "two consecutive high-cardinality batches should trigger adaptive skip"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_dram_tier_skips_moderate_ratio_but_keeps_strong_reduction() {
+        // With threshold 0.5, above 524,288 groups the effective threshold is 0.15.
+        let mut probe = SkipAggregationProbe::new(100_000, 0.5, metrics::Count::new());
+        // 550,000 groups / 3,000,000 rows = 0.183 > 0.15 -> should skip.
+        probe.update_state(3_000_000, 550_000);
+        assert!(
+            probe.should_skip(),
+            "DRAM-bound table with 18.3% ratio should skip partial aggregation"
+        );
+
+        // Strong reduction (5.5% ratio < 15%) should NOT skip even above 524,288 groups.
+        let mut strong_probe =
+            SkipAggregationProbe::new(100_000, 0.5, metrics::Count::new());
+        strong_probe.update_state(10_000_000, 550_000);
+        assert!(
+            !strong_probe.should_skip(),
+            "strong reduction (5.5% ratio) should remain in partial aggregation"
         );
     }
 }

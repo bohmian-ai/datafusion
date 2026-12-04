@@ -74,6 +74,25 @@ fn two_level_sub_hash(hash: u64) -> u64 {
     hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
 }
 
+/// Lookahead distance (in rows) for prefetching two-level radix bucket
+/// descriptors during batch probing.
+const PREFETCH_DISTANCE: usize = 16;
+
+/// Issues a non-blocking read prefetch hint for `ptr` into L1 cache.
+#[inline]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(
+            ptr.cast::<i8>(),
+            std::arch::x86_64::_MM_HINT_T0,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
 /// Adaptive single-level / two-level hash table backing [`GroupValuesColumn`].
 enum ColumnHashTable {
     Single(HashTable<(u64, GroupIndexView)>),
@@ -157,6 +176,99 @@ impl ColumnHashTable {
                 buckets[two_level_bucket(hash)].find_mut(two_level_sub_hash(hash), eq)
             }
         }
+    }
+
+    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        if let Self::TwoLevel { buckets, .. } = self {
+            let bucket_ptr = &buckets[two_level_bucket(hash)] as *const _;
+            prefetch_read(bucket_ptr);
+        }
+    }
+
+    /// Probes once for `target_hash`; if an entry exists returns its
+    /// [`GroupIndexView`], otherwise inserts `(target_hash, new_view)` directly
+    /// into the vacant slot, updates `map_size`, promotes to two-level mode at
+    /// [`TWO_LEVEL_THRESHOLD`], and returns `None`.
+    #[inline]
+    fn find_or_insert_accounted(
+        &mut self,
+        target_hash: u64,
+        new_view: GroupIndexView,
+        map_size: &mut usize,
+    ) -> Option<GroupIndexView> {
+        let mut should_promote = false;
+        let existing = match self {
+            Self::Single(table) => {
+                if table.len() < table.capacity() {
+                    match table.entry(
+                        target_hash,
+                        |(exist_hash, _)| *exist_hash == target_hash,
+                        |(h, _)| *h,
+                    ) {
+                        hashbrown::hash_table::Entry::Occupied(occ) => Some(occ.get().1),
+                        hashbrown::hash_table::Entry::Vacant(vac) => {
+                            vac.insert((target_hash, new_view));
+                            should_promote = table.len() >= TWO_LEVEL_THRESHOLD;
+                            None
+                        }
+                    }
+                } else if let Some(&(_, view)) =
+                    table.find(target_hash, |(exist_hash, _)| *exist_hash == target_hash)
+                {
+                    Some(view)
+                } else {
+                    let old_alloc = table.allocation_size();
+                    table.insert_unique(target_hash, (target_hash, new_view), |(h, _)| *h);
+                    let new_alloc = table.allocation_size();
+                    if new_alloc > old_alloc {
+                        *map_size += new_alloc - old_alloc;
+                    }
+                    should_promote = table.len() >= TWO_LEVEL_THRESHOLD;
+                    None
+                }
+            }
+            Self::TwoLevel { buckets, len } => {
+                let sub_hash = two_level_sub_hash(target_hash);
+                let bucket = &mut buckets[two_level_bucket(target_hash)];
+                if bucket.len() < bucket.capacity() {
+                    match bucket.entry(
+                        sub_hash,
+                        |(exist_hash, _)| *exist_hash == target_hash,
+                        |(h, _)| two_level_sub_hash(*h),
+                    ) {
+                        hashbrown::hash_table::Entry::Occupied(occ) => Some(occ.get().1),
+                        hashbrown::hash_table::Entry::Vacant(vac) => {
+                            vac.insert((target_hash, new_view));
+                            *len += 1;
+                            None
+                        }
+                    }
+                } else if let Some(&(_, view)) =
+                    bucket.find(sub_hash, |(exist_hash, _)| *exist_hash == target_hash)
+                {
+                    Some(view)
+                } else {
+                    let old_alloc = bucket.allocation_size();
+                    bucket.insert_unique(
+                        sub_hash,
+                        (target_hash, new_view),
+                        |(h, _)| two_level_sub_hash(*h),
+                    );
+                    let new_alloc = bucket.allocation_size();
+                    if new_alloc > old_alloc {
+                        *map_size += new_alloc - old_alloc;
+                    }
+                    *len += 1;
+                    None
+                }
+            }
+        };
+        if should_promote {
+            self.promote_to_two_level(map_size);
+        }
+        existing
     }
 
     /// Inserts a unique `(hash, view)` entry, updating `map_size` by the exact
@@ -774,24 +886,21 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             .clear();
 
         for (row, &target_hash) in batch_hashes.iter().enumerate() {
-            let entry = self
-                .map
-                .find(target_hash, |(exist_hash, _)| target_hash == *exist_hash);
+            if let Some(&next_hash) = batch_hashes.get(row + PREFETCH_DISTANCE) {
+                self.map.prefetch(next_hash);
+            }
 
-            let Some((_, group_index_view)) = entry else {
-                // 1. Bucket not found case
-                // Build `new inlined group index view`
-                let current_group_idx = self.group_values[0].len()
-                    + self.vectorized_operation_buffers.append_row_indices.len();
-                let group_index_view =
-                    GroupIndexView::new_inlined(current_group_idx as u64);
+            let current_group_idx = self.group_values[0].len()
+                + self.vectorized_operation_buffers.append_row_indices.len();
+            let candidate_view =
+                GroupIndexView::new_inlined(current_group_idx as u64);
 
-                // Insert the `group index view` and its hash into `map`
-                self.map.insert_accounted(
-                    (target_hash, group_index_view),
-                    &mut self.map_size,
-                );
-
+            let Some(group_index_view) = self.map.find_or_insert_accounted(
+                target_hash,
+                candidate_view,
+                &mut self.map_size,
+            ) else {
+                // 1. Bucket not found case: already inserted into vacant slot
                 // Add row index to `vectorized_append_row_indices`
                 self.vectorized_operation_buffers
                     .append_row_indices

@@ -7,7 +7,7 @@ use crate::utils::{
 };
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, OffsetSizeTrait, PrimitiveArray,
-    StringArrayType,
+    StringArrayType, StringViewArray,
 };
 use arrow::datatypes::{ArrowNativeType, DataType, Int32Type, Int64Type};
 use datafusion_common::Result;
@@ -109,7 +109,7 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
         }
         DataType::Utf8View => {
             let string_array = args[0].as_string_view();
-            character_length_general::<Int32Type, _>(&string_array)
+            character_length_view(string_array)
         }
         DataType::Dictionary(_, _) => {
             let dictionary = args[0].as_any_dictionary();
@@ -118,6 +118,83 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
         }
         _ => unreachable!("CharacterLengthFunc"),
     }
+}
+
+/// Returns `true` when every string in `array` is guaranteed to be ASCII.
+///
+/// Checks each underlying data buffer once using `slice::is_ascii` (which uses
+/// vectorized word-at-a-time scanning) instead of per-row slice lookups, and
+/// checks inline views (`len <= 12`) directly in their `u128` representation.
+///
+/// May conservatively return `false` if an unused region of a shared data
+/// buffer (for example from a sliced `StringViewArray`) contains non-ASCII
+/// bytes; callers fall back to exact per-row UTF-8 counting in that case.
+fn string_view_is_ascii(array: &StringViewArray) -> bool {
+    if !array
+        .data_buffers()
+        .iter()
+        .all(|buf| buf.as_slice().is_ascii())
+    {
+        return false;
+    }
+
+    // Inline ByteView layout (little-endian u128):
+    //   bytes 0..4:  length (u32, <= 12)
+    //   bytes 4..16: inline string bytes, zero-padded past `length`
+    // Checking the high bit of bytes 4..16 verifies ASCII in a single bitwise op.
+    const INLINE_ASCII_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
+    array
+        .views()
+        .iter()
+        .all(|&view| (view as u32) > 12 || (view & INLINE_ASCII_MASK) == 0)
+}
+
+/// Computes `character_length` for a [`StringViewArray`].
+///
+/// When [`string_view_is_ascii`] proves the array is ASCII-only, lengths are
+/// read directly from the raw `views()` buffer (`view as u32`) without
+/// dereferencing any string buffers. Otherwise falls back to exact per-row
+/// UTF-8 character counting.
+///
+/// # Errors
+///
+/// Currently infallible; returns `Result<ArrayRef>` to match the scalar
+/// function dispatch signature.
+fn character_length_view(array: &StringViewArray) -> Result<ArrayRef> {
+    let nulls = array.nulls().cloned();
+    if string_view_is_ascii(array) {
+        let values: Vec<i32> = array
+            .views()
+            .iter()
+            .map(|&view| (view as u32) as i32)
+            .collect();
+        return Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+            values.into(),
+            nulls,
+        )));
+    }
+
+    let values: Vec<i32> = (0..array.len())
+        .map(|i| {
+            if array.is_null(i) {
+                0
+            } else {
+                // SAFETY: `i < array.len()` and `i` is non-null.
+                let value = unsafe { array.value_unchecked(i) };
+                if value.is_empty() {
+                    0
+                } else if value.is_ascii() {
+                    value.len() as i32
+                } else {
+                    value.chars().count() as i32
+                }
+            }
+        })
+        .collect();
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        nulls,
+    )))
 }
 
 fn character_length_general<'a, T, V>(array: &V) -> Result<ArrayRef>
@@ -232,6 +309,76 @@ mod tests {
             Int32,
             Int32Array
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_string_view_character_length_ascii_utf8_nulls_and_slices() -> Result<()> {
+        use super::character_length;
+        use arrow::array::{ArrayRef, AsArray, StringViewArray};
+        use std::sync::Arc;
+
+        // 1. All-ASCII mix of inline (<= 12 bytes), outlined (> 12 bytes), empty, and nulls.
+        let ascii_view: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some(""),
+            Some("abc"),
+            Some("exactly12chr"),
+            Some("outlined_ascii_string_longer_than_12_bytes"),
+            None,
+        ]));
+        let result = character_length(&[Arc::clone(&ascii_view)])?;
+        let actual = result.as_primitive::<arrow::datatypes::Int32Type>();
+        let expected = Int32Array::from(vec![Some(0), Some(3), Some(12), Some(42), None]);
+        assert_eq!(actual, &expected);
+
+        // 2. Sliced all-ASCII StringViewArray.
+        let sliced_ascii = ascii_view.slice(1, 3);
+        let result = character_length(&[sliced_ascii])?;
+        let actual = result.as_primitive::<arrow::datatypes::Int32Type>();
+        let expected = Int32Array::from(vec![Some(3), Some(12), Some(42)]);
+        assert_eq!(actual, &expected);
+
+        // 3. Mixed ASCII + multi-byte UTF-8 inline & outlined + nulls.
+        let mixed_view: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("josé"),                             // inline, 4 chars, 5 bytes
+            Some("🚀✨"),                             // inline, 2 chars, 8 bytes
+            Some("plain_ascii_outlined_value_12345"), // outlined ASCII, 32 chars
+            Some("joséjoséjoséjosé"),                 // outlined UTF-8, 16 chars, 20 bytes
+            None,
+            Some(""),
+        ]));
+        let result = character_length(&[Arc::clone(&mixed_view)])?;
+        let actual = result.as_primitive::<arrow::datatypes::Int32Type>();
+        let expected = Int32Array::from(vec![
+            Some(4),
+            Some(2),
+            Some(32),
+            Some(16),
+            None,
+            Some(0),
+        ]);
+        assert_eq!(actual, &expected);
+
+        // 4. Slice containing only ASCII rows from an array whose shared data buffer
+        //    also holds non-ASCII outlined bytes (must still produce exact results).
+        let sliced_from_mixed = mixed_view.slice(2, 1);
+        let result = character_length(&[sliced_from_mixed])?;
+        let actual = result.as_primitive::<arrow::datatypes::Int32Type>();
+        let expected = Int32Array::from(vec![Some(32)]);
+        assert_eq!(actual, &expected);
+
+        // 5. Non-ASCII inline only (no data buffers).
+        let inline_utf8: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("café"),
+            Some("a"),
+            None,
+            Some("日本"),
+        ]));
+        let result = character_length(&[inline_utf8])?;
+        let actual = result.as_primitive::<arrow::datatypes::Int32Type>();
+        let expected = Int32Array::from(vec![Some(4), Some(1), None, Some(2)]);
+        assert_eq!(actual, &expected);
 
         Ok(())
     }

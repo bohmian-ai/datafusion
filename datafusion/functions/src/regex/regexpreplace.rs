@@ -8,11 +8,13 @@ use memchr::memchr;
 use crate::utils::transform_leaf_type_preserving_encoding;
 use arrow::array::ArrayDataBuilder;
 use arrow::array::BufferBuilder;
+use arrow::array::ByteView;
 use arrow::array::GenericStringArray;
-use arrow::array::StringViewBuilder;
+use arrow::array::make_view;
 use arrow::array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow::array::{ArrayAccessor, StringViewArray};
 use arrow::array::{ArrayIter, AsArray, new_null_array};
+use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::ScalarValue;
@@ -261,6 +263,222 @@ fn regex_replace_posix_groups(replacement: &str) -> String {
         .into_owned()
 }
 
+/// Atom in the anchored ASCII prefix of a [`PrefixDelimExtractor`].
+enum PrefixAtom {
+    /// Required literal ASCII bytes.
+    Literal(Vec<u8>),
+    /// Optional non-empty literal ASCII bytes (`c?` or `(?:literal)?`).
+    Optional(Vec<u8>),
+}
+
+/// Fast direct extractor for anchored patterns of the form
+/// `^<ascii-prefix-with-optionals>([^<delim>]+)<delim>.*$` with replacement
+/// `${1}` and `limit == 1` (such as ClickBench Q28's URL domain extractor).
+///
+/// Replaces NFA/DFA execution with literal prefix matching + SIMD `memchr`
+/// while preserving 100% exact Rust `regex` semantics, including greedy
+/// backtracking of a trailing optional prefix and newline rejection in `.*$`.
+struct PrefixDelimExtractor {
+    atoms: Vec<PrefixAtom>,
+    delim: u8,
+}
+
+impl PrefixDelimExtractor {
+    /// Attempts to compile `(pattern, replacement)` into a
+    /// [`PrefixDelimExtractor`]; returns `None` if the pattern contains any
+    /// construct outside the verified exact-equivalence subset.
+    fn try_new(pattern: &str, replacement: &str) -> Option<Self> {
+        if replacement != "${1}" || !pattern.starts_with('^') || !pattern.ends_with(".*$")
+        {
+            return None;
+        }
+        let body = &pattern[1..pattern.len() - 3];
+        let body_bytes = body.as_bytes();
+        let &delim = body_bytes.last()?;
+        if !is_plain_ascii_literal(delim) || delim == b'\n' {
+            return None;
+        }
+
+        // Expect `([^<delim>]+)<delim>` (8 ASCII bytes) at the end of `body`.
+        if body_bytes.len() < 8 {
+            return None;
+        }
+        let capture_start = body_bytes.len() - 8;
+        let expected_tail = [b'(', b'[', b'^', delim, b']', b'+', b')', delim];
+        if &body_bytes[capture_start..] != &expected_tail {
+            return None;
+        }
+
+        let prefix_bytes = &body_bytes[..capture_start];
+        let atoms = parse_prefix_atoms(prefix_bytes)?;
+
+        // Verify deterministic non-overlapping transitions and exact 1-step
+        // backtracking for an optional trailing atom before `([^<delim>]+)`.
+        for i in 0..atoms.len() {
+            if let PrefixAtom::Optional(opt) = &atoms[i] {
+                if opt.is_empty() {
+                    return None;
+                }
+                if i + 1 < atoms.len() {
+                    match &atoms[i + 1] {
+                        PrefixAtom::Literal(next_lit) => {
+                            if next_lit.is_empty() || opt[0] == next_lit[0] {
+                                return None;
+                            }
+                        }
+                        PrefixAtom::Optional(_) => return None,
+                    }
+                } else if opt.contains(&delim) {
+                    return None;
+                }
+            }
+        }
+
+        Some(Self { atoms, delim })
+    }
+
+    /// Extracts capture group 1 as a sub-slice of `val`, or returns `val`
+    /// unchanged when the full anchored pattern does not match.
+    #[inline]
+    fn extract<'a>(&self, val: &'a str) -> &'a str {
+        let bytes = val.as_bytes();
+        let mut pos = 0usize;
+        let mut last_opt_start: Option<usize> = None;
+
+        for (idx, atom) in self.atoms.iter().enumerate() {
+            match atom {
+                PrefixAtom::Literal(lit) => {
+                    if !bytes[pos..].starts_with(lit) {
+                        return val;
+                    }
+                    pos += lit.len();
+                }
+                PrefixAtom::Optional(opt) => {
+                    if bytes[pos..].starts_with(opt) {
+                        if idx + 1 == self.atoms.len() {
+                            last_opt_start = Some(pos);
+                        }
+                        pos += opt.len();
+                    }
+                }
+            }
+        }
+
+        let Some(rel_delim) = memchr(self.delim, &bytes[pos..]) else {
+            return val;
+        };
+
+        let (cap_start, delim_pos) = if rel_delim == 0 {
+            if let Some(opt_start) = last_opt_start {
+                (opt_start, pos)
+            } else {
+                return val;
+            }
+        } else {
+            (pos, pos + rel_delim)
+        };
+
+        if memchr(b'\n', &bytes[delim_pos + 1..]).is_some() {
+            return val;
+        }
+
+        &val[cap_start..delim_pos]
+    }
+}
+
+/// Returns `true` if `b` is an ASCII byte with no special meaning in regex syntax.
+#[inline]
+fn is_plain_ascii_literal(b: u8) -> bool {
+    b.is_ascii()
+        && !matches!(
+            b,
+            b'\\'
+                | b'.'
+                | b'+'
+                | b'*'
+                | b'?'
+                | b'('
+                | b')'
+                | b'|'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'^'
+                | b'$'
+        )
+}
+
+/// Parses an escaped literal byte after `\` if it represents a literal ASCII
+/// punctuation/metacharacter (never character classes like `\d`, `\w`, `\s`).
+#[inline]
+fn parse_escaped_literal(b: u8) -> Option<u8> {
+    if b.is_ascii_punctuation() {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// Parses an anchored ASCII prefix containing literals, `c?`, and `(?:lit)?`.
+fn parse_prefix_atoms(bytes: &[u8]) -> Option<Vec<PrefixAtom>> {
+    let mut atoms: Vec<PrefixAtom> = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"(?:") {
+            i += 3;
+            let mut lit = Vec::new();
+            while i < bytes.len() && bytes[i] != b')' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    let esc = *bytes.get(i)?;
+                    lit.push(parse_escaped_literal(esc)?);
+                    i += 1;
+                } else if is_plain_ascii_literal(bytes[i]) {
+                    lit.push(bytes[i]);
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            if i >= bytes.len() || bytes[i] != b')' || lit.is_empty() {
+                return None;
+            }
+            i += 1;
+            if bytes.get(i) != Some(&b'?') {
+                return None;
+            }
+            i += 1;
+            atoms.push(PrefixAtom::Optional(lit));
+        } else {
+            let ch = if bytes[i] == b'\\' {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                i += 1;
+                parse_escaped_literal(esc)?
+            } else if is_plain_ascii_literal(bytes[i]) {
+                let b = bytes[i];
+                i += 1;
+                b
+            } else {
+                return None;
+            };
+
+            if bytes.get(i) == Some(&b'?') {
+                i += 1;
+                atoms.push(PrefixAtom::Optional(vec![ch]));
+            } else if let Some(PrefixAtom::Literal(lit)) = atoms.last_mut() {
+                lit.push(ch);
+            } else {
+                atoms.push(PrefixAtom::Literal(vec![ch]));
+            }
+        }
+    }
+
+    Some(atoms)
+}
+
 struct ShortRegex {
     /// Shortened anchored regex used to extract capture group 1 directly.
     /// See [`try_build_short_extract_regex`] for details.
@@ -269,13 +487,15 @@ struct ShortRegex {
     locs: CaptureLocations,
 }
 
-/// Holds the normal compiled regex together with the optional fast path used
-/// for `regexp_replace(str, '^...(capture)...*$', '\1')` and a reusable output
-/// scratch buffer to avoid per-row `String` allocations.
+/// Holds the normal compiled regex together with optional fast paths used for
+/// anchored prefix-delimiter extraction and `regexp_replace(str, '^...(capture)...*$', '\1')`,
+/// plus a reusable output scratch buffer to avoid per-row `String` allocations.
 struct OptimizedRegex {
     /// Full regex used for the normal replacement path and as a correctness fallback.
     re: Regex,
-    /// Precomputed state for the direct-extraction fast path, when applicable.
+    /// Direct literal-prefix + `memchr` extractor when applicable.
+    prefix_delim: Option<PrefixDelimExtractor>,
+    /// Precomputed state for the direct-extraction regex fast path, when applicable.
     short_re: Option<ShortRegex>,
     /// Reusable output buffer for general replacements across rows in a batch.
     scratch: String,
@@ -284,24 +504,26 @@ struct OptimizedRegex {
 }
 
 impl OptimizedRegex {
-    /// Builds any reusable state needed by the extraction fast path and buffer reuse.
-    ///
-    /// The fast path is only enabled for single replacements where the pattern
-    /// and replacement satisfy [`try_build_short_extract_regex`].
+    /// Builds any reusable state needed by the extraction fast paths and buffer reuse.
     fn new(re: Regex, limit: usize, pattern: &str, replacement: &str) -> Self {
-        let short_re = if limit == 1 {
-            try_build_short_extract_regex(pattern, replacement)
+        let prefix_delim = if limit == 1 {
+            PrefixDelimExtractor::try_new(pattern, replacement)
         } else {
             None
         };
 
-        let short_re = short_re.map(|short_re| {
-            let locs = short_re.capture_locations();
-            ShortRegex { short_re, locs }
-        });
+        let short_re = if limit == 1 && prefix_delim.is_none() {
+            try_build_short_extract_regex(pattern, replacement).map(|short_re| {
+                let locs = short_re.capture_locations();
+                ShortRegex { short_re, locs }
+            })
+        } else {
+            None
+        };
 
         Self {
             re,
+            prefix_delim,
             short_re,
             scratch: String::new(),
             has_dollar: replacement.contains('$'),
@@ -322,6 +544,14 @@ impl OptimizedRegex {
                 let Some(m) = self.re.find(val) else {
                     return val;
                 };
+                if replacement.is_empty() {
+                    if m.start() == 0 {
+                        return &val[m.end()..];
+                    }
+                    if m.end() == val.len() {
+                        return &val[..m.start()];
+                    }
+                }
                 self.scratch.clear();
                 self.scratch.push_str(&val[..m.start()]);
                 self.scratch.push_str(replacement);
@@ -386,6 +616,10 @@ impl OptimizedRegex {
         limit: usize,
         replacement: &str,
     ) -> &'a str {
+        if let Some(extractor) = self.prefix_delim.as_ref() {
+            return extractor.extract(val);
+        }
+
         if let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() {
             // If the shortened regex does not match, the original anchored regex would
             // also leave the input unchanged.
@@ -720,25 +954,107 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         }
         DataType::Utf8View => {
             let string_view_array = as_string_view_array(&args[0])?;
-
-            let mut builder = StringViewBuilder::with_capacity(string_view_array.len());
-
-            for val in string_view_array.iter() {
-                if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
-                    builder.append_value(result);
-                } else {
-                    builder.append_null();
-                }
-            }
-
-            let result = builder.finish();
+            let result = regexp_replace_string_view_zero_copy(
+                string_view_array,
+                &mut opt_re,
+                limit,
+                replacement.as_str(),
+            );
             Ok(Arc::new(result) as ArrayRef)
         }
         _ => unreachable!(
             "Invalid data type for regexp_replace: {}",
             string_array_type
         ),
+    }
+}
+
+/// Applies `opt_re` to a [`StringViewArray`] using zero-copy `ByteView` slicing
+/// whenever a row's replacement output is a contiguous sub-slice of the input
+/// string (including unmodified rows, prefix/suffix removals, and capture-group
+/// extractions such as URL host extraction).
+///
+/// Any output longer than 12 bytes that is not a contiguous slice of the input
+/// is appended to newly allocated 2 MiB output buffers. Null bitmaps are
+/// preserved directly from the input array.
+fn regexp_replace_string_view_zero_copy(
+    string_view_array: &StringViewArray,
+    opt_re: &mut OptimizedRegex,
+    limit: usize,
+    replacement: &str,
+) -> StringViewArray {
+    const OUT_BLOCK_SIZE: usize = 2 * 1024 * 1024;
+
+    let input_views = string_view_array.views();
+    let input_buffers = string_view_array.data_buffers();
+    let mut out_buffers: Vec<Buffer> = input_buffers.to_vec();
+    let mut in_progress: Vec<u8> = Vec::new();
+    let mut out_views: Vec<u128> = Vec::with_capacity(string_view_array.len());
+    let mut referenced_input_buffers = false;
+
+    for i in 0..string_view_array.len() {
+        if string_view_array.is_null(i) {
+            out_views.push(0);
+            continue;
+        }
+
+        // SAFETY: `i < string_view_array.len()` and row `i` is non-null.
+        let val = unsafe { string_view_array.value_unchecked(i) };
+        let result = opt_re.replacen(val, limit, replacement);
+        let res_bytes = result.as_bytes();
+        let res_len = res_bytes.len();
+
+        if res_len <= 12 {
+            out_views.push(make_view(res_bytes, 0, 0));
+            continue;
+        }
+
+        let val_start = val.as_ptr() as usize;
+        let val_end = val_start + val.len();
+        let res_start = res_bytes.as_ptr() as usize;
+        let res_end = res_start + res_len;
+
+        if res_start >= val_start && res_end <= val_end {
+            // `result` is a contiguous UTF-8 slice of `val`. Since `res_len > 12`,
+            // `val.len() > 12`, so `input_views[i]` is an outlined view pointing
+            // into `input_buffers[input_bv.buffer_index]`.
+            let input_bv = ByteView::from(input_views[i]);
+            let rel_offset = (res_start - val_start) as u32;
+            let new_offset = input_bv.offset + rel_offset;
+            out_views.push(make_view(res_bytes, input_bv.buffer_index, new_offset));
+            referenced_input_buffers = true;
+        } else {
+            if in_progress.len() + res_len > OUT_BLOCK_SIZE {
+                let flushed = std::mem::replace(
+                    &mut in_progress,
+                    Vec::with_capacity(OUT_BLOCK_SIZE.max(res_len)),
+                );
+                out_buffers.push(Buffer::from_vec(flushed));
+            }
+            let buffer_index = out_buffers.len() as u32;
+            let offset = in_progress.len() as u32;
+            in_progress.extend_from_slice(res_bytes);
+            out_views.push(make_view(res_bytes, buffer_index, offset));
+        }
+    }
+
+    if !in_progress.is_empty() {
+        out_buffers.push(Buffer::from_vec(in_progress));
+    }
+    if !referenced_input_buffers && out_buffers.len() == input_buffers.len() {
+        out_buffers.clear();
+    }
+
+    let nulls = string_view_array.nulls().cloned();
+    // SAFETY: Every view is either masked by `nulls`, an inline UTF-8 view
+    // (`<= 12` bytes), a valid UTF-8 sub-slice of an input `StringViewArray`
+    // buffer, or a valid UTF-8 slice appended to `out_buffers`.
+    unsafe {
+        StringViewArray::new_unchecked(
+            ScalarBuffer::from(out_views),
+            out_buffers.into(),
+            nulls,
+        )
     }
 }
 
@@ -1181,5 +1497,122 @@ mod tests {
         .unwrap();
         assert_eq!(re.as_ref(), &expected);
         assert_eq!(re.null_count(), 3);
+    }
+
+    #[test]
+    fn test_utf8view_zero_copy_and_prefix_delim_extractor_parity() {
+        let inputs = vec![
+            Some("https://www.very-long-domain-name.example.com/path/to/page?q=1"),
+            Some("http://short.io/abc"),
+            Some("http://www./backtrack-domain"),
+            Some("https://subdomain.example.org/"),
+            Some("https://www.example.com/has\nnewline"),
+            Some("http://no-trailing-slash.example.com"),
+            Some("ftp://other-scheme.example.com/path"),
+            Some("https://www.café-ünicode-domain.example/p"),
+            Some(""),
+            None,
+        ];
+
+        let view_array = StringViewArray::from(inputs.clone());
+        let pattern = "^https?://(?:www\\.)?([^/]+)/.*$";
+        let replacement = "\\1";
+
+        let actual = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(view_array.clone()),
+            Arc::new(StringArray::from(vec![pattern])),
+            Arc::new(StringArray::from(vec![replacement])),
+        ])
+        .unwrap();
+        let actual_view = actual.as_string_view();
+
+        // Verify 100% exact parity against raw `regex::Regex::replacen`.
+        let reference_re = Regex::new(pattern).unwrap();
+        let expected_vals: Vec<Option<String>> = inputs
+            .iter()
+            .map(|opt| opt.map(|s| reference_re.replacen(s, 1, "${1}").into_owned()))
+            .collect();
+        let expected = StringViewArray::from(
+            expected_vals
+                .iter()
+                .map(|o| o.as_deref())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(actual_view, &expected);
+
+        // Verify zero-copy: output shares the exact input data buffers without
+        // allocating any extra buffer!
+        assert_eq!(
+            actual_view.data_buffers().len(),
+            view_array.data_buffers().len()
+        );
+        for (out_buf, in_buf) in actual_view
+            .data_buffers()
+            .iter()
+            .zip(view_array.data_buffers().iter())
+        {
+            assert_eq!(out_buf.as_ptr(), in_buf.as_ptr());
+        }
+
+        // Verify sliced StringViewArray parity.
+        let sliced = view_array.slice(1, 6);
+        let actual_sliced = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(sliced),
+            Arc::new(StringArray::from(vec![pattern])),
+            Arc::new(StringArray::from(vec![replacement])),
+        ])
+        .unwrap();
+        assert_eq!(actual_sliced.as_string_view(), &expected.slice(1, 6));
+    }
+
+    #[test]
+    fn test_utf8view_prefix_suffix_strip_and_buffered_fallback() {
+        let inputs = vec![
+            Some("prefix_long_outlined_string_value_12345"),
+            Some("prefix_short"),
+            Some("unmatched_long_outlined_string_value"),
+            None,
+        ];
+        let view_array = StringViewArray::from(inputs.clone());
+
+        // 1. Prefix removal -> zero-copy slice into input buffer.
+        let stripped = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(view_array.clone()),
+            Arc::new(StringArray::from(vec!["^prefix_"])),
+            Arc::new(StringArray::from(vec![""])),
+        ])
+        .unwrap();
+        let stripped_view = stripped.as_string_view();
+        assert_eq!(
+            stripped_view,
+            &StringViewArray::from(vec![
+                Some("long_outlined_string_value_12345"),
+                Some("short"),
+                Some("unmatched_long_outlined_string_value"),
+                None,
+            ])
+        );
+        assert_eq!(
+            stripped_view.data_buffers().len(),
+            view_array.data_buffers().len()
+        );
+
+        // 2. General multi-match replacement ('g') -> falls back to buffered output.
+        let replaced = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(view_array),
+            Arc::new(StringArray::from(vec!["_"])),
+            Arc::new(StringArray::from(vec!["--"])),
+            Arc::new(StringArray::from(vec!["g"])),
+        ])
+        .unwrap();
+        assert_eq!(
+            replaced.as_string_view(),
+            &StringViewArray::from(vec![
+                Some("prefix--long--outlined--string--value--12345"),
+                Some("prefix--short"),
+                Some("unmatched--long--outlined--string--value"),
+                None,
+            ])
+        );
     }
 }

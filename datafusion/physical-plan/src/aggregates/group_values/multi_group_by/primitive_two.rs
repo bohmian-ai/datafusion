@@ -9,14 +9,21 @@
 use std::hash::BuildHasher;
 use std::mem::size_of;
 
-use arrow::array::{Array, ArrayData, ArrayRef, NullBufferBuilder, make_array};
+use arrow::array::{Array, ArrayData, ArrayRef, AsArray, NullBufferBuilder, make_array};
 use arrow::buffer::Buffer;
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{
+    DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
+    DurationNanosecondType, DurationSecondType, Int8Type, Int16Type, Int32Type,
+    Int64Type, Schema, SchemaRef, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
+};
 use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
-use hashbrown::hash_table::HashTable;
+use hashbrown::hash_table::{Entry as HashEntry, HashTable};
 
 use crate::aggregates::group_values::GroupValues;
 
@@ -458,13 +465,88 @@ impl<'a> InputSlice<'a> {
     }
 }
 
-/// Extracts an offset-adjusted typed slice from an Arrow primitive array.
-fn extract_input_slice<'a>(buf: &'a Buffer, width: PrimWidth, offset: usize, len: usize) -> InputSlice<'a> {
-    match width {
-        PrimWidth::W1 => InputSlice::W1(&buf.typed_data::<u8>()[offset..offset + len]),
-        PrimWidth::W2 => InputSlice::W2(&buf.typed_data::<u16>()[offset..offset + len]),
-        PrimWidth::W4 => InputSlice::W4(&buf.typed_data::<u32>()[offset..offset + len]),
-        PrimWidth::W8 => InputSlice::W8(&buf.typed_data::<u64>()[offset..offset + len]),
+/// Lookahead distance (in rows) for prefetching two-level radix bucket
+/// descriptors during batch probing.
+const PREFETCH_DISTANCE: usize = 16;
+
+/// Issues a non-blocking read prefetch hint for `ptr` into L1 cache.
+#[inline]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(
+            ptr.cast::<i8>(),
+            std::arch::x86_64::_MM_HINT_T0,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// Extracts an offset-adjusted typed slice directly from a typed Arrow
+/// `PrimitiveArray` without allocating an [`ArrayData`] via `to_data()`.
+fn extract_input_slice(arr: &dyn Array) -> InputSlice<'_> {
+    macro_rules! as_unsigned_slice {
+        ($arr:expr, $ty:ty, $u:ty, $variant:ident) => {{
+            let slice = $arr.as_primitive::<$ty>().values().as_ref();
+            // SAFETY: `$ty::Native` and `$u` have identical size and alignment
+            // with no padding bytes; every bit pattern is valid for `$u`.
+            let raw = unsafe {
+                std::slice::from_raw_parts(slice.as_ptr().cast::<$u>(), slice.len())
+            };
+            InputSlice::$variant(raw)
+        }};
+    }
+
+    match arr.data_type() {
+        DataType::Int8 => as_unsigned_slice!(arr, Int8Type, u8, W1),
+        DataType::UInt8 => InputSlice::W1(arr.as_primitive::<UInt8Type>().values()),
+        DataType::Int16 => as_unsigned_slice!(arr, Int16Type, u16, W2),
+        DataType::UInt16 => InputSlice::W2(arr.as_primitive::<UInt16Type>().values()),
+        DataType::Int32 => as_unsigned_slice!(arr, Int32Type, u32, W4),
+        DataType::UInt32 => InputSlice::W4(arr.as_primitive::<UInt32Type>().values()),
+        DataType::Date32 => as_unsigned_slice!(arr, Date32Type, u32, W4),
+        DataType::Time32(TimeUnit::Second) => {
+            as_unsigned_slice!(arr, Time32SecondType, u32, W4)
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            as_unsigned_slice!(arr, Time32MillisecondType, u32, W4)
+        }
+        DataType::Int64 => as_unsigned_slice!(arr, Int64Type, u64, W8),
+        DataType::UInt64 => InputSlice::W8(arr.as_primitive::<UInt64Type>().values()),
+        DataType::Date64 => as_unsigned_slice!(arr, Date64Type, u64, W8),
+        DataType::Time64(TimeUnit::Microsecond) => {
+            as_unsigned_slice!(arr, Time64MicrosecondType, u64, W8)
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            as_unsigned_slice!(arr, Time64NanosecondType, u64, W8)
+        }
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            as_unsigned_slice!(arr, TimestampSecondType, u64, W8)
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            as_unsigned_slice!(arr, TimestampMillisecondType, u64, W8)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            as_unsigned_slice!(arr, TimestampMicrosecondType, u64, W8)
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            as_unsigned_slice!(arr, TimestampNanosecondType, u64, W8)
+        }
+        DataType::Duration(TimeUnit::Second) => {
+            as_unsigned_slice!(arr, DurationSecondType, u64, W8)
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            as_unsigned_slice!(arr, DurationMillisecondType, u64, W8)
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            as_unsigned_slice!(arr, DurationMicrosecondType, u64, W8)
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            as_unsigned_slice!(arr, DurationNanosecondType, u64, W8)
+        }
+        dt => unreachable!("unsupported primitive data type: {dt}"),
     }
 }
 
@@ -509,46 +591,169 @@ impl U128GroupTable {
         }
     }
 
-    /// Looks up `key` by its 64-bit `hash`, returning its group index if present.
+    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
     #[inline]
-    fn find(&self, hash: u64, key: u128) -> Option<usize> {
-        match self {
-            Self::Single(table) => table.find(hash, |e| e.key == key).map(|e| e.group_idx),
-            Self::TwoLevel { buckets, .. } => {
-                let bucket = &buckets[two_level_bucket(hash)];
-                bucket
-                    .find(two_level_sub_hash(hash), |e| e.key == key)
-                    .map(|e| e.group_idx)
-            }
+    fn prefetch(&self, hash: u64) {
+        if let Self::TwoLevel { buckets, .. } = self {
+            let bucket_ptr = &buckets[two_level_bucket(hash)] as *const _;
+            prefetch_read(bucket_ptr);
         }
     }
 
-    /// Inserts a unique `(key, group_idx)` entry and promotes to two-level mode
-    /// at [`TWO_LEVEL_THRESHOLD`].
+    /// Probes once for `key` by its 64-bit `hash`, returning the existing group
+    /// index or inserting a new one built by `make_group_idx` without re-probing.
     #[inline]
-    fn insert_unique(
+    fn get_or_insert_with(
         &mut self,
         hash: u64,
         key: u128,
-        group_idx: usize,
+        make_group_idx: impl FnOnce() -> usize,
         random_state: &RandomState,
-    ) {
-        let entry = U128Entry { key, group_idx };
-        match self {
+    ) -> usize {
+        let mut should_promote = false;
+        let group_idx = match self {
             Self::Single(table) => {
-                table.insert_unique(hash, entry, |e| hash_u128(e.key, random_state));
-                if table.len() >= TWO_LEVEL_THRESHOLD {
-                    self.promote_to_two_level(random_state);
+                if table.len() < table.capacity() {
+                    match table.entry(
+                        hash,
+                        |e| e.key == key,
+                        |e| hash_u128(e.key, random_state),
+                    ) {
+                        HashEntry::Occupied(occ) => occ.get().group_idx,
+                        HashEntry::Vacant(vac) => {
+                            let group_idx = make_group_idx();
+                            vac.insert(U128Entry { key, group_idx });
+                            should_promote = table.len() >= TWO_LEVEL_THRESHOLD;
+                            group_idx
+                        }
+                    }
+                } else if let Some(found) = table.find(hash, |e| e.key == key) {
+                    found.group_idx
+                } else {
+                    let group_idx = make_group_idx();
+                    table.insert_unique(hash, U128Entry { key, group_idx }, |e| {
+                        hash_u128(e.key, random_state)
+                    });
+                    should_promote = table.len() >= TWO_LEVEL_THRESHOLD;
+                    group_idx
                 }
             }
             Self::TwoLevel { buckets, len } => {
+                let sub_hash = two_level_sub_hash(hash);
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                bucket.insert_unique(two_level_sub_hash(hash), entry, |e| {
-                    two_level_sub_hash(hash_u128(e.key, random_state))
-                });
-                *len += 1;
+                if bucket.len() < bucket.capacity() {
+                    match bucket.entry(
+                        sub_hash,
+                        |e| e.key == key,
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    ) {
+                        HashEntry::Occupied(occ) => occ.get().group_idx,
+                        HashEntry::Vacant(vac) => {
+                            let group_idx = make_group_idx();
+                            vac.insert(U128Entry { key, group_idx });
+                            *len += 1;
+                            group_idx
+                        }
+                    }
+                } else if let Some(found) = bucket.find(sub_hash, |e| e.key == key) {
+                    found.group_idx
+                } else {
+                    let group_idx = make_group_idx();
+                    bucket.insert_unique(
+                        sub_hash,
+                        U128Entry { key, group_idx },
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    );
+                    *len += 1;
+                    group_idx
+                }
             }
+        };
+        if should_promote {
+            self.promote_to_two_level(random_state);
         }
+        group_idx
+    }
+
+    /// Probes once for `key` by its 64-bit `hash`, inserting a new group only
+    /// when `can_insert` is `true`; returns `None` when the key is absent and
+    /// `can_insert` is `false`.
+    #[inline]
+    fn get_or_insert_limited(
+        &mut self,
+        hash: u64,
+        key: u128,
+        can_insert: bool,
+        make_group_idx: impl FnOnce() -> usize,
+        random_state: &RandomState,
+    ) -> Option<usize> {
+        let mut should_promote = false;
+        let result = match self {
+            Self::Single(table) => {
+                if can_insert && table.len() < table.capacity() {
+                    match table.entry(
+                        hash,
+                        |e| e.key == key,
+                        |e| hash_u128(e.key, random_state),
+                    ) {
+                        HashEntry::Occupied(occ) => Some(occ.get().group_idx),
+                        HashEntry::Vacant(vac) => {
+                            let group_idx = make_group_idx();
+                            vac.insert(U128Entry { key, group_idx });
+                            should_promote = table.len() >= TWO_LEVEL_THRESHOLD;
+                            Some(group_idx)
+                        }
+                    }
+                } else if let Some(found) = table.find(hash, |e| e.key == key) {
+                    Some(found.group_idx)
+                } else if can_insert {
+                    let group_idx = make_group_idx();
+                    table.insert_unique(hash, U128Entry { key, group_idx }, |e| {
+                        hash_u128(e.key, random_state)
+                    });
+                    should_promote = table.len() >= TWO_LEVEL_THRESHOLD;
+                    Some(group_idx)
+                } else {
+                    None
+                }
+            }
+            Self::TwoLevel { buckets, len } => {
+                let sub_hash = two_level_sub_hash(hash);
+                let bucket = &mut buckets[two_level_bucket(hash)];
+                if can_insert && bucket.len() < bucket.capacity() {
+                    match bucket.entry(
+                        sub_hash,
+                        |e| e.key == key,
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    ) {
+                        HashEntry::Occupied(occ) => Some(occ.get().group_idx),
+                        HashEntry::Vacant(vac) => {
+                            let group_idx = make_group_idx();
+                            vac.insert(U128Entry { key, group_idx });
+                            *len += 1;
+                            Some(group_idx)
+                        }
+                    }
+                } else if let Some(found) = bucket.find(sub_hash, |e| e.key == key) {
+                    Some(found.group_idx)
+                } else if can_insert {
+                    let group_idx = make_group_idx();
+                    bucket.insert_unique(
+                        sub_hash,
+                        U128Entry { key, group_idx },
+                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
+                    );
+                    *len += 1;
+                    Some(group_idx)
+                } else {
+                    None
+                }
+            }
+        };
+        if should_promote {
+            self.promote_to_two_level(random_state);
+        }
+        result
     }
 
     /// Migrates all entries from the single flat table into 256 radix buckets.
@@ -647,8 +852,6 @@ impl U128GroupTable {
 /// `(Some, Some)` pairs in the primary `u128` table, single-null pairs in
 /// dedicated `u64` tables, and `(None, None)` in a dedicated slot.
 pub struct GroupValuesTwoPrimitive {
-    width0: PrimWidth,
-    width1: PrimWidth,
     col0: PrimitiveColumnStorage,
     col1: PrimitiveColumnStorage,
     /// Primary table for `(Some(v0), Some(v1))` keys.
@@ -659,6 +862,8 @@ pub struct GroupValuesTwoPrimitive {
     col1_only: HashTable<(u64, usize)>,
     /// Group index for `(None, None)`, if seen.
     both_null: Option<usize>,
+    /// Reusable per-batch hash buffer enabling batch hashing + bucket prefetching.
+    hashes_buffer: Vec<u64>,
     /// Keyed hasher state for this instance.
     random_state: RandomState,
 }
@@ -687,14 +892,13 @@ impl GroupValuesTwoPrimitive {
         let width1 =
             PrimWidth::from_data_type(&dt1).expect("column 1 must be supported primitive");
         Self {
-            width0,
-            width1,
             col0: PrimitiveColumnStorage::new(dt0, width0),
             col1: PrimitiveColumnStorage::new(dt1, width1),
             table: U128GroupTable::new(),
             col0_only: HashTable::new(),
             col1_only: HashTable::new(),
             both_null: None,
+            hashes_buffer: Vec::new(),
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
         }
     }
@@ -711,29 +915,43 @@ impl GroupValues for GroupValuesTwoPrimitive {
         groups.clear();
         groups.reserve(n_rows);
 
-        let data0 = arr0.to_data();
-        let data1 = arr1.to_data();
-        let slice0 = extract_input_slice(&data0.buffers()[0], self.width0, arr0.offset(), n_rows);
-        let slice1 = extract_input_slice(&data1.buffers()[0], self.width1, arr1.offset(), n_rows);
+        let slice0 = extract_input_slice(arr0.as_ref());
+        let slice1 = extract_input_slice(arr1.as_ref());
 
         let random_state = self.random_state.clone();
         let has_nulls = arr0.null_count() > 0 || arr1.null_count() > 0;
 
         if !has_nulls {
+            self.hashes_buffer.clear();
+            self.hashes_buffer.reserve(n_rows);
             for row in 0..n_rows {
                 let v0 = slice0.get(row);
                 let v1 = slice1.get(row);
                 let key = (v0 as u128) | ((v1 as u128) << 64);
-                let h = hash_u128(key, &random_state);
-                let group_idx = if let Some(idx) = self.table.find(h, key) {
-                    idx
-                } else {
-                    let idx = self.col0.len();
-                    self.col0.push_value(v0);
-                    self.col1.push_value(v1);
-                    self.table.insert_unique(h, key, idx, &random_state);
-                    idx
-                };
+                self.hashes_buffer.push(hash_u128(key, &random_state));
+            }
+
+            for row in 0..n_rows {
+                if let Some(&next_h) = self.hashes_buffer.get(row + PREFETCH_DISTANCE) {
+                    self.table.prefetch(next_h);
+                }
+                let v0 = slice0.get(row);
+                let v1 = slice1.get(row);
+                let key = (v0 as u128) | ((v1 as u128) << 64);
+                let h = self.hashes_buffer[row];
+                let col0 = &mut self.col0;
+                let col1 = &mut self.col1;
+                let group_idx = self.table.get_or_insert_with(
+                    h,
+                    key,
+                    || {
+                        let idx = col0.len();
+                        col0.push_value(v0);
+                        col1.push_value(v1);
+                        idx
+                    },
+                    &random_state,
+                );
                 groups.push(group_idx);
             }
         } else {
@@ -748,48 +966,54 @@ impl GroupValues for GroupValuesTwoPrimitive {
                         let v1 = slice1.get(row);
                         let key = (v0 as u128) | ((v1 as u128) << 64);
                         let h = hash_u128(key, &random_state);
-                        if let Some(idx) = self.table.find(h, key) {
-                            idx
-                        } else {
-                            let idx = self.col0.len();
-                            self.col0.push_value(v0);
-                            self.col1.push_value(v1);
-                            self.table.insert_unique(h, key, idx, &random_state);
-                            idx
-                        }
+                        let col0 = &mut self.col0;
+                        let col1 = &mut self.col1;
+                        self.table.get_or_insert_with(
+                            h,
+                            key,
+                            || {
+                                let idx = col0.len();
+                                col0.push_value(v0);
+                                col1.push_value(v1);
+                                idx
+                            },
+                            &random_state,
+                        )
                     }
                     (true, false) => {
                         let v0 = slice0.get(row);
                         let h = hash_u64(v0, &random_state);
-                        if let Some(&(_, idx)) =
-                            self.col0_only.find(h, |&(k, _)| k == v0)
-                        {
-                            idx
-                        } else {
-                            let idx = self.col0.len();
-                            self.col0.push_value(v0);
-                            self.col1.push_null();
-                            self.col0_only.insert_unique(h, (v0, idx), |&(k, _)| {
-                                hash_u64(k, &random_state)
-                            });
-                            idx
+                        match self.col0_only.entry(
+                            h,
+                            |&(k, _)| k == v0,
+                            |&(k, _)| hash_u64(k, &random_state),
+                        ) {
+                            HashEntry::Occupied(occ) => occ.get().1,
+                            HashEntry::Vacant(vac) => {
+                                let idx = self.col0.len();
+                                self.col0.push_value(v0);
+                                self.col1.push_null();
+                                vac.insert((v0, idx));
+                                idx
+                            }
                         }
                     }
                     (false, true) => {
                         let v1 = slice1.get(row);
                         let h = hash_u64(v1, &random_state);
-                        if let Some(&(_, idx)) =
-                            self.col1_only.find(h, |&(k, _)| k == v1)
-                        {
-                            idx
-                        } else {
-                            let idx = self.col0.len();
-                            self.col0.push_null();
-                            self.col1.push_value(v1);
-                            self.col1_only.insert_unique(h, (v1, idx), |&(k, _)| {
-                                hash_u64(k, &random_state)
-                            });
-                            idx
+                        match self.col1_only.entry(
+                            h,
+                            |&(k, _)| k == v1,
+                            |&(k, _)| hash_u64(k, &random_state),
+                        ) {
+                            HashEntry::Occupied(occ) => occ.get().1,
+                            HashEntry::Vacant(vac) => {
+                                let idx = self.col0.len();
+                                self.col0.push_null();
+                                self.col1.push_value(v1);
+                                vac.insert((v1, idx));
+                                idx
+                            }
                         }
                     }
                     (false, false) => {
@@ -830,34 +1054,51 @@ impl GroupValues for GroupValuesTwoPrimitive {
         groups.clear();
         groups.reserve(n_rows);
 
-        let data0 = arr0.to_data();
-        let data1 = arr1.to_data();
-        let slice0 =
-            extract_input_slice(&data0.buffers()[0], self.width0, arr0.offset(), n_rows);
-        let slice1 =
-            extract_input_slice(&data1.buffers()[0], self.width1, arr1.offset(), n_rows);
+        let slice0 = extract_input_slice(arr0.as_ref());
+        let slice1 = extract_input_slice(arr1.as_ref());
 
         let random_state = self.random_state.clone();
         let has_nulls = arr0.null_count() > 0 || arr1.null_count() > 0;
         let mut skipped_any = false;
 
         if !has_nulls {
+            self.hashes_buffer.clear();
+            self.hashes_buffer.reserve(n_rows);
             for row in 0..n_rows {
                 let v0 = slice0.get(row);
                 let v1 = slice1.get(row);
                 let key = (v0 as u128) | ((v1 as u128) << 64);
-                let h = hash_u128(key, &random_state);
-                if let Some(idx) = self.table.find(h, key) {
-                    groups.push(idx);
-                } else if self.col0.len() < max_groups {
-                    let idx = self.col0.len();
-                    self.col0.push_value(v0);
-                    self.col1.push_value(v1);
-                    self.table.insert_unique(h, key, idx, &random_state);
-                    groups.push(idx);
-                } else {
-                    groups.push(usize::MAX);
-                    skipped_any = true;
+                self.hashes_buffer.push(hash_u128(key, &random_state));
+            }
+
+            for row in 0..n_rows {
+                if let Some(&next_h) = self.hashes_buffer.get(row + PREFETCH_DISTANCE) {
+                    self.table.prefetch(next_h);
+                }
+                let v0 = slice0.get(row);
+                let v1 = slice1.get(row);
+                let key = (v0 as u128) | ((v1 as u128) << 64);
+                let h = self.hashes_buffer[row];
+                let can_insert = self.col0.len() < max_groups;
+                let col0 = &mut self.col0;
+                let col1 = &mut self.col1;
+                match self.table.get_or_insert_limited(
+                    h,
+                    key,
+                    can_insert,
+                    || {
+                        let idx = col0.len();
+                        col0.push_value(v0);
+                        col1.push_value(v1);
+                        idx
+                    },
+                    &random_state,
+                ) {
+                    Some(idx) => groups.push(idx),
+                    None => {
+                        groups.push(usize::MAX);
+                        skipped_any = true;
+                    }
                 }
             }
         } else {
@@ -872,57 +1113,72 @@ impl GroupValues for GroupValuesTwoPrimitive {
                         let v1 = slice1.get(row);
                         let key = (v0 as u128) | ((v1 as u128) << 64);
                         let h = hash_u128(key, &random_state);
-                        if let Some(idx) = self.table.find(h, key) {
-                            idx
-                        } else if self.col0.len() < max_groups {
-                            let idx = self.col0.len();
-                            self.col0.push_value(v0);
-                            self.col1.push_value(v1);
-                            self.table.insert_unique(h, key, idx, &random_state);
-                            idx
-                        } else {
-                            skipped_any = true;
-                            usize::MAX
+                        let can_insert = self.col0.len() < max_groups;
+                        let col0 = &mut self.col0;
+                        let col1 = &mut self.col1;
+                        match self.table.get_or_insert_limited(
+                            h,
+                            key,
+                            can_insert,
+                            || {
+                                let idx = col0.len();
+                                col0.push_value(v0);
+                                col1.push_value(v1);
+                                idx
+                            },
+                            &random_state,
+                        ) {
+                            Some(idx) => idx,
+                            None => {
+                                skipped_any = true;
+                                usize::MAX
+                            }
                         }
                     }
                     (true, false) => {
                         let v0 = slice0.get(row);
                         let h = hash_u64(v0, &random_state);
-                        if let Some(&(_, idx)) =
-                            self.col0_only.find(h, |&(k, _)| k == v0)
-                        {
-                            idx
-                        } else if self.col0.len() < max_groups {
-                            let idx = self.col0.len();
-                            self.col0.push_value(v0);
-                            self.col1.push_null();
-                            self.col0_only.insert_unique(h, (v0, idx), |&(k, _)| {
-                                hash_u64(k, &random_state)
-                            });
-                            idx
-                        } else {
-                            skipped_any = true;
-                            usize::MAX
+                        match self.col0_only.entry(
+                            h,
+                            |&(k, _)| k == v0,
+                            |&(k, _)| hash_u64(k, &random_state),
+                        ) {
+                            HashEntry::Occupied(occ) => occ.get().1,
+                            HashEntry::Vacant(vac) => {
+                                if self.col0.len() < max_groups {
+                                    let idx = self.col0.len();
+                                    self.col0.push_value(v0);
+                                    self.col1.push_null();
+                                    vac.insert((v0, idx));
+                                    idx
+                                } else {
+                                    skipped_any = true;
+                                    usize::MAX
+                                }
+                            }
                         }
                     }
                     (false, true) => {
                         let v1 = slice1.get(row);
                         let h = hash_u64(v1, &random_state);
-                        if let Some(&(_, idx)) =
-                            self.col1_only.find(h, |&(k, _)| k == v1)
-                        {
-                            idx
-                        } else if self.col0.len() < max_groups {
-                            let idx = self.col0.len();
-                            self.col0.push_null();
-                            self.col1.push_value(v1);
-                            self.col1_only.insert_unique(h, (v1, idx), |&(k, _)| {
-                                hash_u64(k, &random_state)
-                            });
-                            idx
-                        } else {
-                            skipped_any = true;
-                            usize::MAX
+                        match self.col1_only.entry(
+                            h,
+                            |&(k, _)| k == v1,
+                            |&(k, _)| hash_u64(k, &random_state),
+                        ) {
+                            HashEntry::Occupied(occ) => occ.get().1,
+                            HashEntry::Vacant(vac) => {
+                                if self.col0.len() < max_groups {
+                                    let idx = self.col0.len();
+                                    self.col0.push_null();
+                                    self.col1.push_value(v1);
+                                    vac.insert((v1, idx));
+                                    idx
+                                } else {
+                                    skipped_any = true;
+                                    usize::MAX
+                                }
+                            }
                         }
                     }
                     (false, false) => {
@@ -954,6 +1210,7 @@ impl GroupValues for GroupValuesTwoPrimitive {
             + self.table.allocation_size()
             + self.col0_only.allocation_size()
             + self.col1_only.allocation_size()
+            + self.hashes_buffer.allocated_size()
     }
 
     fn is_empty(&self) -> bool {
@@ -1023,6 +1280,8 @@ impl GroupValues for GroupValuesTwoPrimitive {
         self.col1_only.clear();
         self.col1_only.shrink_to(0, |_| 0);
         self.both_null = None;
+        self.hashes_buffer.clear();
+        self.hashes_buffer.shrink_to(num_rows);
     }
 
     fn shrink_to_fit(&mut self) {
@@ -1034,6 +1293,7 @@ impl GroupValues for GroupValuesTwoPrimitive {
             .shrink_to_fit(|&(k, _)| hash_u64(k, &random_state));
         self.col1_only
             .shrink_to_fit(|&(k, _)| hash_u64(k, &random_state));
+        self.hashes_buffer.shrink_to_fit();
     }
 }
 

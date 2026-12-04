@@ -7,8 +7,7 @@ use arrow::array::{
     LargeBinaryBuilder, LargeStringBuilder, StringBuilder, StringViewBuilder,
 };
 use arrow::datatypes::DataType;
-use datafusion_common::hash_map::Entry;
-use datafusion_common::{HashMap, Result, internal_err};
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
 use std::mem::size_of;
@@ -426,6 +425,7 @@ impl MinMaxBytesState {
     }
 
     /// Set the specified group to the given value, updating memory usage appropriately
+    #[cfg(test)]
     fn set_value(&mut self, group_index: usize, new_val: &[u8]) {
         match self.min_max[group_index].as_mut() {
             None => {
@@ -446,10 +446,17 @@ impl MinMaxBytesState {
         }
     }
 
-    /// Updates the min/max values for the given string values
+    /// Updates the min/max values for the given byte/string values in place.
     ///
-    /// `cmp` is the  comparison function to use, called like `cmp(new_val, existing_val)`
-    /// returns true if the `new_val` should replace `existing_val`
+    /// `cmp` is called as `cmp(new_val, existing_val)` and returns `true` when
+    /// `new_val` should replace `existing_val`. Updates `self.min_max` directly
+    /// without allocating a per-batch hash map, reusing existing `Vec<u8>`
+    /// capacity on replacement.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result<()>` to match the accumulator
+    /// trait signature.
     fn update_batch<'a, F, I>(
         &mut self,
         iter: I,
@@ -462,39 +469,30 @@ impl MinMaxBytesState {
         I: IntoIterator<Item = Option<&'a [u8]>>,
     {
         self.min_max.resize(total_num_groups, None);
-        // Minimize value copies by calculating the new min/maxes for each group
-        // in this batch (either the existing min/max or the new input value)
-        // and updating the owned values in `self.min_maxes` at most once
-        let mut locations = HashMap::<usize, &[u8]>::with_capacity(group_indices.len());
 
-        // Figure out the new min value for each group
-        for (new_val, group_index) in iter.into_iter().zip(group_indices.iter()) {
-            let group_index = *group_index;
+        for (new_val, &group_index) in iter.into_iter().zip(group_indices.iter()) {
             let Some(new_val) = new_val else {
                 continue; // skip nulls
             };
 
-            match locations.entry(group_index) {
-                Entry::Occupied(mut occupied_entry) => {
-                    if cmp(new_val, occupied_entry.get()) {
-                        occupied_entry.insert(new_val);
-                    }
+            match self.min_max[group_index].as_mut() {
+                None => {
+                    let value = new_val.to_vec();
+                    self.total_data_capacity += value.capacity();
+                    self.total_data_bytes += new_val.len();
+                    self.min_max[group_index] = Some(value);
                 }
-                Entry::Vacant(vacant_entry) => {
-                    if let Some(old_val) = self.min_max[group_index].as_ref() {
-                        if cmp(new_val, old_val) {
-                            vacant_entry.insert(new_val);
-                        }
-                    } else {
-                        vacant_entry.insert(new_val);
+                Some(existing_val) => {
+                    if cmp(new_val, existing_val) {
+                        self.total_data_bytes -= existing_val.len();
+                        self.total_data_bytes += new_val.len();
+                        self.total_data_capacity -= existing_val.capacity();
+                        existing_val.clear();
+                        existing_val.extend_from_slice(new_val);
+                        self.total_data_capacity += existing_val.capacity();
                     }
                 }
             }
-        }
-
-        // Update self.min_max with any new min/max values we found in the input
-        for (group_index, location) in locations.iter() {
-            self.set_value(*group_index, location);
         }
 
         Ok(())
@@ -636,6 +634,125 @@ mod tests {
                 .as_string::<i32>(),
             &expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_min_max_across_types_nulls_and_batches() -> Result<()> {
+        use arrow::array::{BinaryArray, LargeStringArray, StringViewArray};
+
+        // Utf8 MIN & MAX across multiple batches + merge_batch + nulls
+        let mut min_utf8 = MinMaxBytesAccumulator::new_min(DataType::Utf8);
+        let mut max_utf8 = MinMaxBytesAccumulator::new_max(DataType::Utf8);
+        let b1: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("delta"),
+            Some("charlie"),
+            None,
+            Some("bravo"),
+        ]));
+        let b2: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("alpha"),
+            None,
+            Some("echo"),
+            Some("foxtrot"),
+        ]));
+        min_utf8.update_batch(&[Arc::clone(&b1)], &[0, 0, 1, 2], None, 3)?;
+        min_utf8.merge_batch(&[Arc::clone(&b2)], &[0, 1, 2, 1], 3)?;
+        assert_eq!(
+            min_utf8.evaluate(EmitTo::All)?.as_string::<i32>(),
+            &StringArray::from(vec![Some("alpha"), Some("foxtrot"), Some("bravo")])
+        );
+
+        max_utf8.update_batch(&[b1], &[0, 0, 1, 2], None, 3)?;
+        max_utf8.merge_batch(&[b2], &[0, 1, 2, 1], 3)?;
+        assert_eq!(
+            max_utf8.evaluate(EmitTo::All)?.as_string::<i32>(),
+            &StringArray::from(vec![Some("delta"), Some("foxtrot"), Some("echo")])
+        );
+
+        // LargeUtf8 MIN
+        let mut min_large = MinMaxBytesAccumulator::new_min(DataType::LargeUtf8);
+        let lb1: ArrayRef = Arc::new(LargeStringArray::from(vec![
+            Some("zebra"),
+            Some("apple"),
+            None,
+        ]));
+        let lb2: ArrayRef = Arc::new(LargeStringArray::from(vec![Some("aardvark"), None]));
+        min_large.update_batch(&[lb1], &[0, 0, 1], None, 2)?;
+        min_large.update_batch(&[lb2], &[0, 1], None, 2)?;
+        assert_eq!(
+            min_large.evaluate(EmitTo::All)?.as_string::<i64>(),
+            &LargeStringArray::from(vec![Some("aardvark"), None])
+        );
+
+        // Utf8View MIN & MAX (inline + outlined strings, nulls, multiple batches)
+        let mut min_view = MinMaxBytesAccumulator::new_min(DataType::Utf8View);
+        let mut max_view = MinMaxBytesAccumulator::new_max(DataType::Utf8View);
+        let vb1: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("https://example.com/zzz"),
+            Some("https://example.com/mmm"),
+            None,
+            Some("short"),
+        ]));
+        let vb2: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("https://example.com/aaa"),
+            Some("tiny"),
+            Some("https://example.com/yyy_long_outlined"),
+        ]));
+        min_view.update_batch(&[Arc::clone(&vb1)], &[0, 0, 1, 2], None, 3)?;
+        min_view.update_batch(&[Arc::clone(&vb2)], &[0, 2, 0], None, 3)?;
+        assert_eq!(
+            min_view.evaluate(EmitTo::All)?.as_string_view(),
+            &StringViewArray::from(vec![
+                Some("https://example.com/aaa"),
+                None,
+                Some("short"),
+            ])
+        );
+
+        max_view.update_batch(&[vb1], &[0, 0, 1, 2], None, 3)?;
+        max_view.update_batch(&[vb2], &[0, 2, 0], None, 3)?;
+        assert_eq!(
+            max_view.evaluate(EmitTo::All)?.as_string_view(),
+            &StringViewArray::from(vec![
+                Some("https://example.com/zzz"),
+                None,
+                Some("tiny"),
+            ])
+        );
+
+        // Binary MIN & MAX
+        let mut min_bin = MinMaxBytesAccumulator::new_min(DataType::Binary);
+        let mut max_bin = MinMaxBytesAccumulator::new_max(DataType::Binary);
+        let bin1: ArrayRef = Arc::new(BinaryArray::from(vec![
+            Some(b"\x02\xff".as_slice()),
+            Some(b"\x01\x00".as_slice()),
+            None,
+        ]));
+        let bin2: ArrayRef = Arc::new(BinaryArray::from(vec![
+            Some(b"\x01\x01".as_slice()),
+            Some(b"\xff\x00".as_slice()),
+        ]));
+        min_bin.update_batch(&[Arc::clone(&bin1)], &[0, 0, 1], None, 2)?;
+        min_bin.update_batch(&[Arc::clone(&bin2)], &[0, 1], None, 2)?;
+        assert_eq!(
+            min_bin.evaluate(EmitTo::All)?.as_binary::<i32>(),
+            &BinaryArray::from(vec![
+                Some(b"\x01\x00".as_slice()),
+                Some(b"\xff\x00".as_slice()),
+            ])
+        );
+
+        max_bin.update_batch(&[bin1], &[0, 0, 1], None, 2)?;
+        max_bin.update_batch(&[bin2], &[0, 1], None, 2)?;
+        assert_eq!(
+            max_bin.evaluate(EmitTo::All)?.as_binary::<i32>(),
+            &BinaryArray::from(vec![
+                Some(b"\x02\xff".as_slice()),
+                Some(b"\xff\x00".as_slice()),
+            ])
+        );
+
         Ok(())
     }
 }

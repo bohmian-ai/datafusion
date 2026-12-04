@@ -143,6 +143,104 @@ fn two_level_sub_hash(hash: u64) -> u64 {
     hash.wrapping_mul(TWO_LEVEL_HASH_MIX)
 }
 
+/// Issues a non-blocking read prefetch hint for `ptr` into L1 cache.
+#[inline]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(
+            ptr.cast::<i8>(),
+            std::arch::x86_64::_MM_HINT_T0,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// Lookahead distance (in rows) for prefetching two-level radix bucket
+/// descriptors during batch probing.
+const PREFETCH_DISTANCE: usize = 16;
+
+/// Appends an out-of-line (`value.len() > 12`) byte slice into `in_progress`
+/// (flushing to `completed` if it would exceed [`BYTE_VIEW_MAX_BLOCK_SIZE`]),
+/// pushes its constructed `ByteView` onto `views`, and returns the `u128` view.
+#[inline]
+fn append_outlined_value(
+    views: &mut Vec<u128>,
+    in_progress: &mut Vec<u8>,
+    completed: &mut Vec<Buffer>,
+    value: &[u8],
+) -> u128 {
+    let len = value.len();
+    debug_assert!(len > 12);
+    if in_progress.len() + len > BYTE_VIEW_MAX_BLOCK_SIZE {
+        let flushed = std::mem::replace(
+            in_progress,
+            Vec::with_capacity(BYTE_VIEW_MAX_BLOCK_SIZE.max(len)),
+        );
+        completed.push(Buffer::from_vec(flushed));
+    }
+
+    let buffer_index = completed.len() as u32;
+    let offset = in_progress.len() as u32;
+    in_progress.extend_from_slice(value);
+
+    let view = make_view(value, buffer_index, offset);
+    views.push(view);
+    view
+}
+
+/// Result of a single-probe lookup into [`BytesViewTable`].
+enum BytesViewEntry<'a, V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    /// An equal entry was already present; holds its payload.
+    Occupied(V),
+    /// No matching entry was found in single-level mode with spare capacity;
+    /// holds the vacant slot for direct insertion without re-probing.
+    VacantSingle {
+        vacant: hashbrown::hash_table::VacantEntry<'a, Entry<V>>,
+    },
+    /// No matching entry was found in two-level mode with spare capacity;
+    /// holds the vacant slot and a mutable reference to the aggregate count.
+    VacantTwoLevel {
+        vacant: hashbrown::hash_table::VacantEntry<'a, Entry<V>>,
+        len: &'a mut usize,
+    },
+    /// No matching entry was found, and the target table was at its exact
+    /// capacity boundary (so `find` was used to avoid growing on a hit).
+    MissNeedsGrow,
+}
+
+impl<V> BytesViewEntry<'_, V>
+where
+    V: Debug + PartialEq + Eq + Clone + Copy + Default,
+{
+    /// Inserts `entry` into this vacant slot without re-probing the hash table.
+    ///
+    /// Returns `true` if the table is in single-level mode and the caller should
+    /// check [`BytesViewTable::maybe_promote`].
+    #[inline]
+    fn insert_vacant(self, entry: Entry<V>) -> bool {
+        match self {
+            Self::VacantSingle { vacant } => {
+                vacant.insert(entry);
+                true
+            }
+            Self::VacantTwoLevel { vacant, len } => {
+                vacant.insert(entry);
+                *len += 1;
+                false
+            }
+            Self::Occupied(_) | Self::MissNeedsGrow => {
+                unreachable!("insert_vacant called on non-vacant entry")
+            }
+        }
+    }
+}
+
 /// Adaptive single-level / two-level radix-partitioned hash table backing
 /// [`ArrowBytesViewMap`].
 ///
@@ -216,19 +314,67 @@ where
         }
     }
 
-    /// Looks up an entry by its 64-bit `hash` and equality predicate.
+    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
     #[inline]
-    fn find(&self, hash: u64, eq: impl FnMut(&Entry<V>) -> bool) -> Option<&Entry<V>> {
+    fn prefetch(&self, hash: u64) {
+        if let Self::TwoLevel { buckets, .. } = self {
+            let bucket_ptr = &buckets[two_level_bucket(hash)] as *const _;
+            prefetch_read(bucket_ptr);
+        }
+    }
+
+    /// Probes the table once for `hash` and `eq`, returning either the existing
+    /// payload or a vacant handle that inserts directly without re-probing.
+    ///
+    /// When the target table is at its exact capacity boundary (`len == capacity`),
+    /// falls back to `find` so that hits on existing keys (or capped lookups)
+    /// never trigger a spurious hash-table resize.
+    #[inline]
+    fn entry(
+        &mut self,
+        hash: u64,
+        eq: impl FnMut(&Entry<V>) -> bool,
+    ) -> BytesViewEntry<'_, V> {
         match self {
-            Self::Single(table) => table.find(hash, eq),
-            Self::TwoLevel { buckets, .. } => {
-                let bucket = &buckets[two_level_bucket(hash)];
-                bucket.find(two_level_sub_hash(hash), eq)
+            Self::Single(table) => {
+                if table.len() < table.capacity() {
+                    match table.entry(hash, eq, |h| h.hash) {
+                        hashbrown::hash_table::Entry::Occupied(occ) => {
+                            BytesViewEntry::Occupied(occ.get().payload)
+                        }
+                        hashbrown::hash_table::Entry::Vacant(vacant) => {
+                            BytesViewEntry::VacantSingle { vacant }
+                        }
+                    }
+                } else if let Some(found) = table.find(hash, eq) {
+                    BytesViewEntry::Occupied(found.payload)
+                } else {
+                    BytesViewEntry::MissNeedsGrow
+                }
+            }
+            Self::TwoLevel { buckets, len } => {
+                let sub_hash = two_level_sub_hash(hash);
+                let bucket = &mut buckets[two_level_bucket(hash)];
+                if bucket.len() < bucket.capacity() {
+                    match bucket.entry(sub_hash, eq, |h| two_level_sub_hash(h.hash)) {
+                        hashbrown::hash_table::Entry::Occupied(occ) => {
+                            BytesViewEntry::Occupied(occ.get().payload)
+                        }
+                        hashbrown::hash_table::Entry::Vacant(vacant) => {
+                            BytesViewEntry::VacantTwoLevel { vacant, len }
+                        }
+                    }
+                } else if let Some(found) = bucket.find(sub_hash, eq) {
+                    BytesViewEntry::Occupied(found.payload)
+                } else {
+                    BytesViewEntry::MissNeedsGrow
+                }
             }
         }
     }
 
-    /// Inserts a unique entry, promoting to two-level mode when reaching
+    /// Inserts a unique entry after a [`BytesViewEntry::MissNeedsGrow`] probe,
+    /// growing the target table and promoting to two-level mode at
     /// [`TWO_LEVEL_THRESHOLD`].
     #[inline]
     fn insert_unique(&mut self, hash: u64, entry: Entry<V>) {
@@ -246,6 +392,17 @@ where
                 });
                 *len += 1;
             }
+        }
+    }
+
+    /// Promotes from single-level to two-level mode if the entry count has
+    /// reached [`TWO_LEVEL_THRESHOLD`].
+    #[inline]
+    fn maybe_promote(&mut self) {
+        if let Self::Single(table) = self
+            && table.len() >= TWO_LEVEL_THRESHOLD
+        {
+            self.promote_to_two_level();
         }
     }
 
@@ -524,6 +681,10 @@ where
         assert_eq!(values.len(), self.hashes_buffer.len());
 
         for i in 0..values.len() {
+            if let Some(&next_hash) = self.hashes_buffer.get(i + PREFETCH_DISTANCE) {
+                self.map.prefetch(next_hash);
+            }
+
             let view_u128 = input_views[i];
             let hash = self.hashes_buffer[i];
 
@@ -547,84 +708,93 @@ where
             // Extract length from the view (first 4 bytes of u128 in little-endian)
             let len = view_u128 as u32;
 
-            // Check if value already exists
-            let maybe_payload = {
-                // Borrow completed and in_progress for comparison
+            // Single-probe lookup: probe once and reuse the vacant slot on miss.
+            let entry = {
                 let completed = &self.completed;
                 let in_progress = &self.in_progress;
 
-                self.map
-                    .find(hash, |header| {
-                        if header.hash != hash {
-                            return false;
-                        }
+                self.map.entry(hash, |header| {
+                    if header.hash != hash {
+                        return false;
+                    }
 
-                        // Fast path: inline strings can be compared directly
-                        if len <= 12 {
-                            return header.view == view_u128;
-                        }
+                    // Fast path: inline strings can be compared directly
+                    if len <= 12 {
+                        return header.view == view_u128;
+                    }
 
-                        // For larger strings: first compare the 4-byte prefix
-                        let stored_prefix = (header.view >> 32) as u32;
-                        let input_prefix = (view_u128 >> 32) as u32;
-                        if stored_prefix != input_prefix {
-                            return false;
-                        }
+                    // For outlined strings: compare both length (bits 0..32) and
+                    // 4-byte prefix (bits 32..64) in one 64-bit comparison before
+                    // touching out-of-line memory.
+                    if (header.view as u64) != (view_u128 as u64) {
+                        return false;
+                    }
 
-                        // Prefix matched - compare full bytes
-                        let byte_view = ByteView::from(header.view);
-                        let stored_len = byte_view.length as usize;
-                        let buffer_index = byte_view.buffer_index as usize;
-                        let offset = byte_view.offset as usize;
+                    // Length and prefix matched - compare full bytes
+                    let byte_view = ByteView::from(header.view);
+                    let stored_len = byte_view.length as usize;
+                    let buffer_index = byte_view.buffer_index as usize;
+                    let offset = byte_view.offset as usize;
 
-                        let stored_value = if buffer_index < completed.len() {
-                            &completed[buffer_index].as_slice()
-                                [offset..offset + stored_len]
-                        } else {
-                            &in_progress[offset..offset + stored_len]
-                        };
-                        let input_value: &[u8] = values.value(i).as_ref();
-                        stored_value == input_value
-                    })
-                    .map(|entry| entry.payload)
+                    let stored_value = if buffer_index < completed.len() {
+                        &completed[buffer_index].as_slice()[offset..offset + stored_len]
+                    } else {
+                        &in_progress[offset..offset + stored_len]
+                    };
+                    let input_value: &[u8] = values.value(i).as_ref();
+                    stored_value == input_value
+                })
             };
 
-            let maybe_payload = if let Some(payload) = maybe_payload {
-                Some(payload)
-            } else if max_entries.is_some_and(|limit| self.views.len() >= limit) {
-                None
-            } else {
-                // no existing value, make a new one
-                let (new_view, payload) = if len <= 12 {
-                    // Inline path: bytes are already packed in view_u128.
-                    // The inline ByteView format is [len:u32 LE][data:12 bytes zero-padded],
-                    // so extracting bytes from the u128 avoids a round-trip through
-                    // values.value(i) (which reads the views buffer and returns the same slice).
-                    let view_bytes = view_u128.to_le_bytes();
-                    let value = &view_bytes[4..4 + len as usize];
-                    let payload = make_payload_fn(Some(value));
-                    // For inline strings, the stored view is identical to the input view:
-                    // make_view(value, 0, 0) produces the same u128 as view_u128.
-                    //
-                    // SAFETY: view_u128 was a valid view, and the enclosing `len <= 12`
-                    // ensures it is inline
-                    let new_view = unsafe { self.append_inline_view(view_u128) };
-                    (new_view, payload)
-                } else {
-                    let value: &[u8] = values.value(i).as_ref();
-                    let payload = make_payload_fn(Some(value));
-                    let new_view = self.append_value(value);
-                    (new_view, payload)
-                };
+            let maybe_payload = match entry {
+                BytesViewEntry::Occupied(payload) => Some(payload),
+                vacant => {
+                    if max_entries.is_some_and(|limit| self.views.len() >= limit) {
+                        None
+                    } else {
+                        // No existing value; append view and insert directly into the vacant slot.
+                        let (new_view, payload) = if len <= 12 {
+                            // Inline path: bytes are already packed in view_u128.
+                            // The inline ByteView format is [len:u32 LE][data:12 bytes zero-padded],
+                            // so extracting bytes from the u128 avoids a round-trip through
+                            // values.value(i) (which reads the views buffer and returns the same slice).
+                            let view_bytes = view_u128.to_le_bytes();
+                            let value = &view_bytes[4..4 + len as usize];
+                            let payload = make_payload_fn(Some(value));
+                            self.views.push(view_u128);
+                            (view_u128, payload)
+                        } else {
+                            let value: &[u8] = values.value(i).as_ref();
+                            let payload = make_payload_fn(Some(value));
+                            let new_view = append_outlined_value(
+                                &mut self.views,
+                                &mut self.in_progress,
+                                &mut self.completed,
+                                value,
+                            );
+                            (new_view, payload)
+                        };
 
-                let new_header = Entry {
-                    view: new_view,
-                    hash,
-                    payload,
-                };
+                        let new_header = Entry {
+                            view: new_view,
+                            hash,
+                            payload,
+                        };
 
-                self.map.insert_unique(hash, new_header);
-                Some(payload)
+                        match vacant {
+                            BytesViewEntry::MissNeedsGrow => {
+                                self.map.insert_unique(hash, new_header);
+                            }
+                            vacant => {
+                                let check_promote = vacant.insert_vacant(new_header);
+                                if check_promote {
+                                    self.map.maybe_promote();
+                                }
+                            }
+                        }
+                        Some(payload)
+                    }
+                }
             };
             observe_payload_fn(maybe_payload);
         }
@@ -723,51 +893,6 @@ where
             }),
             _ => unreachable!("Utf8/Binary should use `ArrowBytesMap`"),
         })
-    }
-
-    /// Append an already-computed inline view (len <= 12) directly, bypassing
-    /// buffer allocation.
-    ///
-    /// Returns the view that was stored (identical to the argument).
-    ///
-    /// # Safety
-    ///
-    /// `view` must be a valid inline `ByteView`: the length field in the low
-    /// 32 bits must be <= 12, and the remaining 12 bytes must hold the
-    /// value's bytes (zero-padded if shorter). Calling with a non-inline view
-    /// would store a value that downstream `views` consumers interpret as
-    /// `[buffer_index, offset]` into the `completed`/`in_progress` buffers,
-    /// which is unsound for any view that didn't originate from a real
-    /// allocation in those buffers.
-    unsafe fn append_inline_view(&mut self, view: u128) -> u128 {
-        self.views.push(view);
-        view
-    }
-
-    /// Append a value to our buffers and return the view pointing to it
-    fn append_value(&mut self, value: &[u8]) -> u128 {
-        let len = value.len();
-        let view = if len <= 12 {
-            make_view(value, 0, 0)
-        } else {
-            // Ensure buffer is big enough
-            if self.in_progress.len() + len > BYTE_VIEW_MAX_BLOCK_SIZE {
-                let flushed = std::mem::replace(
-                    &mut self.in_progress,
-                    Vec::with_capacity(BYTE_VIEW_MAX_BLOCK_SIZE),
-                );
-                self.completed.push(Buffer::from_vec(flushed));
-            }
-
-            let buffer_index = self.completed.len() as u32;
-            let offset = self.in_progress.len() as u32;
-            self.in_progress.extend_from_slice(value);
-
-            make_view(value, buffer_index, offset)
-        };
-
-        self.views.push(view);
-        view
     }
 
     /// Total number of entries (including null, if present)
