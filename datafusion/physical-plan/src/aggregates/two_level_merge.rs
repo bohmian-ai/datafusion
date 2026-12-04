@@ -2,15 +2,19 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Local two-level parallel bucket-merge hash aggregation.
+//! Local direct-pipelined hash aggregation merge.
 //!
 //! When a multi-partition `AggregateExec(FinalPartitioned)` sits directly above
 //! a local `RepartitionExec(Hash(group_keys))` over an `AggregateExec(Partial)`
 //! (never crossing a distributed/network shuffle or foreign `ExecutionPlan`),
-//! [`TwoLevelFinalHashAggregateStream`] bypasses `RepartitionExec`'s
-//! string-copying scatter and merges one radix bucket (`1/256` of the key
-//! space) at a time on each Final worker so the active Final hash table stays
-//! L2/L3-cache resident.
+//! [`TwoLevelFinalHashAggregateStream`] connects Partial workers directly to
+//! Final partition streams via accounted per-partition channels (matching
+//! `RepartitionExec`'s exact `REPARTITION_RANDOM_STATE` `hash % N` routing) and
+//! streams every incoming batch in a single `O(N)` pass directly into
+//! [`AggregateHashTable<FinalMarker>`] (whose internal two-level radix tables
+//! already partition high-cardinality groups into 256 cache-friendly buckets
+//! with DRAM prefetching), with `O(1)` streaming buffer overhead and full
+//! spill support.
 
 use std::fmt;
 use std::mem::size_of;
@@ -47,59 +51,34 @@ use crate::{
 };
 use datafusion_common_runtime::SpawnedTask;
 
-/// Number of radix buckets (top 8 bits of the 64-bit group key hash).
-const NUM_BUCKETS: usize = 256;
-
-/// Shift to extract the top 8 bits of a 64-bit hash as a radix bucket ID.
-const BUCKET_SHIFT: u32 = 56;
-
-/// Per-Final-partition buffered row count above which Final switches from a
-/// single direct merge to one-radix-bucket-at-a-time L2/L3-cache-resident
-/// merging.
-const TWO_LEVEL_FINAL_BUCKET_THRESHOLD: usize = 32_768;
-
-/// A partition-routed partial-state batch accompanied by per-row radix bucket
-/// IDs (`0..256`) computed once on the Partial worker.
-struct PartitionChunk {
-    batch: RecordBatch,
-    bucket_ids: Vec<u8>,
-}
-
-impl PartitionChunk {
-    /// Approximate heap memory held by this chunk for memory-pool accounting.
-    fn memory_size(&self) -> usize {
-        self.batch.get_array_memory_size() + self.bucket_ids.capacity()
-    }
-}
-
-/// RAII wrapper holding a [`PartitionChunk`] whose memory is accounted in the
-/// hub's per-partition queue [`MemoryReservation`].
+/// RAII wrapper holding a routed [`RecordBatch`] whose memory is accounted in
+/// the hub's per-partition queue [`MemoryReservation`].
 ///
 /// Dropping this wrapper (whether on normal dequeue, channel close, error, or
 /// cancellation) always releases its reserved bytes back to the pool.
 struct AccountedChunk {
-    chunk: Option<PartitionChunk>,
+    batch: Option<RecordBatch>,
     reserved_bytes: usize,
     reservation: Arc<Mutex<MemoryReservation>>,
 }
 
 impl AccountedChunk {
     fn new(
-        chunk: PartitionChunk,
+        batch: RecordBatch,
         reserved_bytes: usize,
         reservation: Arc<Mutex<MemoryReservation>>,
     ) -> Self {
         Self {
-            chunk: Some(chunk),
+            batch: Some(batch),
             reserved_bytes,
             reservation,
         }
     }
 
-    fn take_chunk(&mut self) -> PartitionChunk {
-        self.chunk
+    fn take_batch(&mut self) -> RecordBatch {
+        self.batch
             .take()
-            .expect("AccountedChunk inner chunk already taken")
+            .expect("AccountedChunk inner batch already taken")
     }
 
     fn release(mut self) {
@@ -122,15 +101,9 @@ impl Drop for AccountedChunk {
 
 /// Item transported from Partial workers to Final partition streams.
 enum QueuedChunk {
-    /// Chunk held in memory and accounted in the hub's queue reservation.
+    /// Batch held in memory and accounted in the hub's queue reservation.
     Memory(AccountedChunk),
-    /// Chunk spilled to disk because the hub's queue reservation could not grow.
-    Spilled(Arc<dyn SpillFile>),
-}
-
-/// First chunk passed into [`TwoLevelFinalHashAggregateStream::run_streaming_spill`].
-enum FirstSpillChunk {
-    Memory(PartitionChunk),
+    /// Batch spilled to disk because the hub's queue reservation could not grow.
     Spilled(Arc<dyn SpillFile>),
 }
 
@@ -429,9 +402,9 @@ impl Drop for WorkerCompletionGuard {
 }
 
 /// Drives one Partial partition stream, hashing group keys once with
-/// [`REPARTITION_RANDOM_STATE`] to route each row to
-/// `partition = hash % num_output_partitions` (matching `RepartitionExec`)
-/// while tagging each row with intra-partition radix bucket `hash >> 56`.
+/// [`REPARTITION_RANDOM_STATE`] to route each row in a single `O(N)` pass to
+/// `partition = hash % num_output_partitions` (matching `RepartitionExec`,
+/// using a bitmask fast path when `num_output_partitions` is a power of two).
 #[expect(clippy::too_many_arguments)]
 async fn run_partial_worker(
     mut stream: SendableRecordBatchStream,
@@ -459,10 +432,11 @@ async fn run_partial_worker(
         }
     };
 
+    let is_pow2 = num_output_partitions.is_power_of_two();
+    let part_mask = (num_output_partitions - 1) as u64;
     let num_parts_u64 = num_output_partitions as u64;
     let mut hashes_buffer: Vec<u64> = Vec::new();
     let mut part_indices: Vec<Vec<u32>> = vec![Vec::new(); num_output_partitions];
-    let mut part_bucket_ids: Vec<Vec<u8>> = vec![Vec::new(); num_output_partitions];
 
     while let Some(item) = stream.next().await {
         if cancelled.load(Ordering::Acquire) {
@@ -499,16 +473,32 @@ async fn run_partial_worker(
             return;
         }
 
-        for p in 0..num_output_partitions {
-            part_indices[p].clear();
-            part_bucket_ids[p].clear();
+        let est_per_part = (num_rows / num_output_partitions).saturating_add(16);
+        for idx_vec in &mut part_indices {
+            idx_vec.clear();
+            if idx_vec.capacity() < est_per_part
+                && let Err(err) = idx_vec.try_reserve(est_per_part)
+            {
+                fail_and_cancel(
+                    &mut completion_guard,
+                    &DataFusionError::ResourcesExhausted(format!(
+                        "Failed to allocate partition index buffer: {err}"
+                    )),
+                );
+                return;
+            }
         }
 
-        for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
-            let bucket_id = (hash >> BUCKET_SHIFT) as u8;
-            let part = (hash % num_parts_u64) as usize;
-            part_indices[part].push(row_idx as u32);
-            part_bucket_ids[part].push(bucket_id);
+        if is_pow2 {
+            for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
+                let part = (hash & part_mask) as usize;
+                part_indices[part].push(row_idx as u32);
+            }
+        } else {
+            for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
+                let part = (hash % num_parts_u64) as usize;
+                part_indices[part].push(row_idx as u32);
+            }
         }
 
         let mut any_open = false;
@@ -540,18 +530,13 @@ async fn run_partial_worker(
                 }
             };
 
-            let bucket_ids = std::mem::take(&mut part_bucket_ids[p]);
-            let chunk = PartitionChunk {
-                batch: sub_batch,
-                bucket_ids,
-            };
-            let chunk_bytes = chunk.memory_size();
+            let chunk_bytes = sub_batch.get_array_memory_size();
 
             let try_reserve = queue_reservations[p].lock().try_grow(chunk_bytes);
             match try_reserve {
                 Ok(()) => {
                     let accounted = AccountedChunk::new(
-                        chunk,
+                        sub_batch,
                         chunk_bytes,
                         Arc::clone(&queue_reservations[p]),
                     );
@@ -568,7 +553,7 @@ async fn run_partial_worker(
                         return;
                     }
                     match spill_managers[p].spill_record_batch_and_finish(
-                        &[chunk.batch],
+                        &[sub_batch],
                         "TwoLevelMergeHubQueue",
                     ) {
                         Ok(Some(spill_file)) => {
@@ -653,13 +638,14 @@ impl Drop for ConsumerCancelGuard {
     }
 }
 
-/// Final hash aggregate stream for local two-level parallel bucket-merge.
+/// Final hash aggregate stream for local direct-pipelined parallel merge.
 ///
-/// Receives pre-bucketed partial-state chunks directly from Partial workers
-/// and, for high-cardinality partitions (`> 32,768` rows), merges one radix
-/// bucket (`1/256` of total groups) at a time so each Final hash table stays
-/// L2/L3-cache resident. Under memory pressure, seamlessly falls back to
-/// streaming [`AggregateHashTable<FinalMarker>`] with [`AggregateSpill`].
+/// Streams partition-routed partial-state batches directly from Partial workers
+/// into a single [`AggregateHashTable<FinalMarker>`] in `O(N)` time and `O(1)`
+/// streaming buffer space, releasing each incoming batch and its hub queue
+/// reservation immediately after merging. Under memory pressure, seamlessly
+/// spills via [`AggregateSpill`] and accounts for materialized output expansion
+/// via `spill_output`.
 pub(crate) struct TwoLevelFinalHashAggregateStream {
     schema: SchemaRef,
     input_schema: SchemaRef,
@@ -821,187 +807,57 @@ impl TwoLevelFinalHashAggregateStream {
         }
     }
 
-    /// Core state machine: collects partition chunks (falling back to streaming
-    /// spill mode if memory is tight) and then merges either directly (low
-    /// cardinality) or one L2/L3-cache-resident radix bucket at a time (high
-    /// cardinality).
+    /// Core streaming state machine: merges each incoming batch directly into
+    /// [`AggregateHashTable<FinalMarker>`] in a single `O(N)` pass with `O(1)`
+    /// buffer space, releasing each batch and its hub queue reservation
+    /// immediately after merging, then emits final results (or replays spills).
     fn create_stream(mut self) -> impl Stream<Item = Result<RecordBatch>> {
         async_try_stream(|mut emitter| async move {
             let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-            let mut pending_chunks: Vec<PartitionChunk> = Vec::new();
-            let mut buffered_rows: usize = 0;
-            let mut buffered_bytes: usize = 0;
+            let mut hash_table = self.new_final_table()?;
+            let mut spill_context = self.new_spill_context()?;
+            let mut received_any_rows = false;
 
             while let Some(chunk_res) = self.rx.recv().await {
                 match chunk_res? {
-                    QueuedChunk::Spilled(spill_file) => {
-                        self.run_streaming_spill(
-                            pending_chunks,
-                            FirstSpillChunk::Spilled(spill_file),
-                            buffered_bytes,
-                            &mut emitter,
-                        )
-                        .await?;
-                        self.cancel_guard.mark_completed();
-                        return Ok(());
-                    }
                     QueuedChunk::Memory(mut accounted) => {
-                        let chunk_bytes = accounted.reserved_bytes;
-                        match self.reservation.try_grow(chunk_bytes) {
-                            Ok(()) => {
-                                let chunk = accounted.take_chunk();
-                                accounted.release();
-                                buffered_rows += chunk.batch.num_rows();
-                                buffered_bytes += chunk_bytes;
-                                pending_chunks.push(chunk);
-                            }
-                            Err(DataFusionError::ResourcesExhausted(_)) => {
-                                // Release the hub queue reservation first so a
-                                // tight pool does not fail solely on transient
-                                // 2x handoff accounting.
-                                let chunk = accounted.take_chunk();
-                                accounted.release();
-                                match self.reservation.try_grow(chunk_bytes) {
-                                    Ok(()) => {
-                                        buffered_rows += chunk.batch.num_rows();
-                                        buffered_bytes += chunk_bytes;
-                                        pending_chunks.push(chunk);
-                                    }
-                                    Err(DataFusionError::ResourcesExhausted(_)) => {
-                                        // Memory is tight: switch to streaming
-                                        // Final aggregation with full
-                                        // `AggregateSpill` support.
-                                        self.run_streaming_spill(
-                                            pending_chunks,
-                                            FirstSpillChunk::Memory(chunk),
-                                            buffered_bytes,
-                                            &mut emitter,
-                                        )
-                                        .await?;
-                                        self.cancel_guard.mark_completed();
-                                        return Ok(());
-                                    }
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                            Err(err) => return Err(err),
+                        let batch = accounted.take_batch();
+                        accounted.release();
+                        if batch.num_rows() == 0 {
+                            continue;
                         }
-                    }
-                }
-            }
-
-            if buffered_rows == 0 {
-                self.reservation.free();
-                self.cancel_guard.mark_completed();
-                return Ok(());
-            }
-
-            if buffered_rows <= TWO_LEVEL_FINAL_BUCKET_THRESHOLD {
-                // Low-cardinality fast path: merge all chunks into one table
-                // without per-bucket slicing overhead.
-                let mut hash_table = self.new_final_table()?;
-                let mut spill_context = self.new_spill_context()?;
-                for chunk in pending_chunks {
-                    let chunk_bytes = chunk.memory_size();
-                    let timer = elapsed_compute.timer();
-                    self.aggregate_or_spill(
-                        &chunk.batch,
-                        &mut hash_table,
-                        &mut spill_context,
-                        buffered_bytes,
-                    )?;
-                    timer.done();
-                    drop(chunk);
-                    buffered_bytes = buffered_bytes.saturating_sub(chunk_bytes);
-                }
-                self.emit_table_or_spills(
-                    hash_table,
-                    spill_context,
-                    0,
-                    &mut emitter,
-                )
-                .await?;
-                self.reservation.free();
-                self.cancel_guard.mark_completed();
-                return Ok(());
-            }
-
-            // High-cardinality two-level path: merge one radix bucket (1/256th
-            // of the key space) at a time so the active Final hash table stays
-            // L2/L3-cache resident, emitting and dropping each bucket before
-            // starting the next. Because partition routing uses
-            // `hash % num_output_partitions` independently of `hash >> 56`,
-            // any radix bucket `0..256` may be present on this partition.
-            let mut bucket_present = [false; NUM_BUCKETS];
-            for chunk in &pending_chunks {
-                for &b in &chunk.bucket_ids {
-                    bucket_present[b as usize] = true;
-                }
-            }
-            let mut row_indices: Vec<u32> = Vec::new();
-
-            for (target_bucket_idx, &present) in bucket_present.iter().enumerate() {
-                if !present {
-                    continue;
-                }
-                let target_bucket = target_bucket_idx as u8;
-                let mut hash_table: Option<AggregateHashTable<FinalMarker>> = None;
-                let mut spill_context: Option<Box<AggregateSpill>> = None;
-
-                for chunk in &pending_chunks {
-                    let timer = elapsed_compute.timer();
-                    row_indices.clear();
-                    for (idx, &b) in chunk.bucket_ids.iter().enumerate() {
-                        if b == target_bucket {
-                            row_indices.push(idx as u32);
-                        }
-                    }
-                    if row_indices.is_empty() {
+                        received_any_rows = true;
+                        let timer = elapsed_compute.timer();
+                        self.aggregate_or_spill(
+                            &batch,
+                            &mut hash_table,
+                            &mut spill_context,
+                        )?;
                         timer.done();
-                        continue;
                     }
-
-                    let table = match hash_table.as_mut() {
-                        Some(t) => t,
-                        None => {
-                            let t = self.new_final_table()?;
-                            spill_context = self.new_spill_context()?;
-                            hash_table.insert(t)
+                    QueuedChunk::Spilled(spill_file) => {
+                        if self
+                            .aggregate_spilled_file(
+                                spill_file,
+                                &mut hash_table,
+                                &mut spill_context,
+                            )
+                            .await?
+                        {
+                            received_any_rows = true;
                         }
-                    };
-
-                    if row_indices.len() == chunk.batch.num_rows() {
-                        self.aggregate_or_spill(
-                            &chunk.batch,
-                            table,
-                            &mut spill_context,
-                            buffered_bytes,
-                        )?;
-                    } else {
-                        let idx_array = UInt32Array::from(row_indices.clone());
-                        let bucket_batch = take_record_batch(&chunk.batch, &idx_array)?;
-                        self.aggregate_or_spill(
-                            &bucket_batch,
-                            table,
-                            &mut spill_context,
-                            buffered_bytes,
-                        )?;
                     }
-                    timer.done();
-                }
-
-                if let Some(table) = hash_table {
-                    self.emit_table_or_spills(
-                        table,
-                        spill_context,
-                        buffered_bytes,
-                        &mut emitter,
-                    )
-                    .await?;
                 }
             }
 
-            drop(pending_chunks);
+            if !received_any_rows {
+                self.reservation.free();
+                self.cancel_guard.mark_completed();
+                return Ok(());
+            }
+
+            self.emit_table_or_spills(hash_table, spill_context, &mut emitter)
+                .await?;
             self.reservation.free();
             self.cancel_guard.mark_completed();
             Ok(())
@@ -1009,19 +865,16 @@ impl TwoLevelFinalHashAggregateStream {
     }
 
     /// Aggregates `batch` into `hash_table`, spilling `hash_table` to disk if
-    /// the combined `base_bytes + table_bytes` exceeds the memory pool budget.
+    /// its reservation exceeds the memory pool budget.
     fn aggregate_or_spill(
         &mut self,
         batch: &RecordBatch,
         hash_table: &mut AggregateHashTable<FinalMarker>,
         spill_context: &mut Option<Box<AggregateSpill>>,
-        base_bytes: usize,
     ) -> Result<()> {
         hash_table.aggregate_batch(batch)?;
-        let needed = base_bytes.saturating_add(Self::reservation_size_for_table(
-            hash_table,
-            spill_context.as_deref(),
-        ));
+        let needed =
+            Self::reservation_size_for_table(hash_table, spill_context.as_deref());
         match self.reservation.try_resize(needed) {
             Ok(()) => Ok(()),
             Err(DataFusionError::ResourcesExhausted(err)) => {
@@ -1033,9 +886,8 @@ impl TwoLevelFinalHashAggregateStream {
                         return Err(DataFusionError::ResourcesExhausted(err));
                     }
                     spill_ctx.sort_and_spill(state_batch)?;
-                    let post_spill = base_bytes.saturating_add(
-                        Self::reservation_size_for_table(hash_table, Some(spill_ctx)),
-                    );
+                    let post_spill =
+                        Self::reservation_size_for_table(hash_table, Some(spill_ctx));
                     let _ = self.reservation.try_resize(post_spill);
                     Ok(())
                 } else {
@@ -1046,115 +898,39 @@ impl TwoLevelFinalHashAggregateStream {
         }
     }
 
-    /// Reads a hub-spilled partial-state file and feeds every batch into
-    /// `hash_table`.
+    /// Reads a hub-spilled partial-state file and feeds every non-empty batch
+    /// into `hash_table`. Returns `true` if at least one row was aggregated.
     async fn aggregate_spilled_file(
         &mut self,
         spill_file: Arc<dyn SpillFile>,
         hash_table: &mut AggregateHashTable<FinalMarker>,
         spill_context: &mut Option<Box<AggregateSpill>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let mut spilled_stream = self
             .hub_spill_manager
             .read_spill_as_stream_unbuffered(spill_file, None)?;
+        let mut received_any = false;
         while let Some(batch) = spilled_stream.next().await.transpose()? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            received_any = true;
             let timer = elapsed_compute.timer();
-            self.aggregate_or_spill(&batch, hash_table, spill_context, 0)?;
+            self.aggregate_or_spill(&batch, hash_table, spill_context)?;
             timer.done();
         }
-        Ok(())
-    }
-
-    /// Streaming fallback used when buffering incoming chunks hits memory
-    /// pressure before all Partial workers finish.
-    async fn run_streaming_spill(
-        &mut self,
-        pending_chunks: Vec<PartitionChunk>,
-        first_chunk: FirstSpillChunk,
-        mut buffered_bytes: usize,
-        emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
-    ) -> Result<()> {
-        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-        let mut hash_table = self.new_final_table()?;
-        let mut spill_context = self.new_spill_context()?;
-
-        for chunk in pending_chunks {
-            let chunk_bytes = chunk.memory_size();
-            let timer = elapsed_compute.timer();
-            self.aggregate_or_spill(
-                &chunk.batch,
-                &mut hash_table,
-                &mut spill_context,
-                buffered_bytes,
-            )?;
-            timer.done();
-            drop(chunk);
-            buffered_bytes = buffered_bytes.saturating_sub(chunk_bytes);
-        }
-
-        match first_chunk {
-            FirstSpillChunk::Memory(chunk) => {
-                let timer = elapsed_compute.timer();
-                self.aggregate_or_spill(
-                    &chunk.batch,
-                    &mut hash_table,
-                    &mut spill_context,
-                    0,
-                )?;
-                timer.done();
-                drop(chunk);
-            }
-            FirstSpillChunk::Spilled(spill_file) => {
-                self.aggregate_spilled_file(
-                    spill_file,
-                    &mut hash_table,
-                    &mut spill_context,
-                )
-                .await?;
-            }
-        }
-
-        while let Some(chunk_res) = self.rx.recv().await {
-            match chunk_res? {
-                QueuedChunk::Memory(mut accounted) => {
-                    let chunk = accounted.take_chunk();
-                    accounted.release();
-                    let timer = elapsed_compute.timer();
-                    self.aggregate_or_spill(
-                        &chunk.batch,
-                        &mut hash_table,
-                        &mut spill_context,
-                        0,
-                    )?;
-                    timer.done();
-                }
-                QueuedChunk::Spilled(spill_file) => {
-                    self.aggregate_spilled_file(
-                        spill_file,
-                        &mut hash_table,
-                        &mut spill_context,
-                    )
-                    .await?;
-                }
-            }
-        }
-
-        self.emit_table_or_spills(hash_table, spill_context, 0, emitter)
-            .await?;
-        self.reservation.free();
-        Ok(())
+        Ok(received_any)
     }
 
     /// Emits final output batches from either `spill_context` (if any spill
     /// occurred) or directly from `hash_table`, accounting for materialized
     /// output memory with `spill_output` fallback and resetting reservation to
-    /// `base_bytes` afterwards.
+    /// zero afterwards.
     async fn emit_table_or_spills(
         &mut self,
         mut hash_table: AggregateHashTable<FinalMarker>,
         spill_context: Option<Box<AggregateSpill>>,
-        base_bytes: usize,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<()> {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
@@ -1167,7 +943,7 @@ impl TwoLevelFinalHashAggregateStream {
             spill_ctx.sort_and_spill(state_batch)?;
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
-            self.reservation.try_resize(base_bytes)?;
+            self.reservation.try_resize(0)?;
             let mut merged = spill_ctx.into_replay_stream(
                 &self.baseline_metrics,
                 metrics,
@@ -1189,12 +965,12 @@ impl TwoLevelFinalHashAggregateStream {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already
-                // resets to `base_bytes`.
-                self.reservation.try_resize(base_bytes)?;
+                // resets to zero.
+                self.reservation.try_resize(0)?;
                 return Ok(());
             };
 
-            let needed = base_bytes.saturating_add(hash_table.memory_size());
+            let needed = hash_table.memory_size();
             match self.reservation.try_resize(needed) {
                 Ok(()) => {}
                 // The materialized output is bigger than the table was. Write
@@ -1212,7 +988,7 @@ impl TwoLevelFinalHashAggregateStream {
                         std::iter::once(Ok(batch)).chain(remaining),
                     )?;
                     drop(hash_table);
-                    self.reservation.try_resize(base_bytes)?;
+                    self.reservation.try_resize(0)?;
                     timer.done();
 
                     while let Some(batch) = output.next().await.transpose()? {
