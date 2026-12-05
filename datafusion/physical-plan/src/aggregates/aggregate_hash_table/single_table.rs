@@ -66,6 +66,31 @@ impl AggregateHashTable<SingleMarker> {
         )
     }
 
+    /// Single aggregation using optional precomputed 64-bit group key hashes.
+    pub(in crate::aggregates) fn aggregate_batch_with_hashes(
+        &mut self,
+        batch: &RecordBatch,
+        hashes: Option<&[u64]>,
+    ) -> Result<()> {
+        self.aggregate_batch_inner_with_hashes(
+            batch,
+            hashes,
+            HashAggregateAccumulator::update_batch,
+            AccumulatorPhase::Update,
+        )
+    }
+
+    /// Evaluates and emits all accumulated groups while keeping the table in
+    /// the `Building` state with warm capacities for reuse.
+    pub(in crate::aggregates) fn emit_all_and_reset(
+        &mut self,
+    ) -> Result<Option<RecordBatch>> {
+        self.emit_all_and_reset_inner(
+            HashAggregateAccumulator::evaluate_to_columns,
+            AccumulatorPhase::Evaluate,
+        )
+    }
+
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
         self.init_empty_grouping_sets()?;
         self.start_outputting();

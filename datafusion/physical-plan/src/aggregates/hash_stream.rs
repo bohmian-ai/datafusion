@@ -204,11 +204,22 @@ impl PartialHashAggregateStream {
         context: &Arc<TaskContext>,
         partition: usize,
     ) -> Result<Self> {
+        let input = agg.input.execute(partition, Arc::clone(context))?;
+        Self::new_with_input(agg, input, context, partition)
+    }
+
+    /// Creates a [`PartialHashAggregateStream`] over a caller-supplied input
+    /// stream (used when a coordinator already pulled initial probe batches).
+    pub(super) fn new_with_input(
+        agg: &AggregateExec,
+        input: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+        partition: usize,
+    ) -> Result<Self> {
         debug_assert_eq!(agg.mode, super::AggregateMode::Partial);
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
         let schema = Arc::clone(&agg.schema);
-        let input = agg.input.execute(partition, Arc::clone(context))?;
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
 
