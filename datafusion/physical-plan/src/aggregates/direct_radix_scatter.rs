@@ -87,23 +87,27 @@ pub(super) fn supports_direct_radix_schema(schema: &Schema) -> bool {
 }
 
 /// Per-bucket typed primitive staging buffer.
+///
+/// `nulls` is created lazily only if a null value is ever scattered into this
+/// bucket, allowing pure non-null primitive columns to scatter with zero
+/// validity-bitmap writes.
 struct PrimitiveBucket<T: ArrowPrimitiveType> {
     values: Vec<T::Native>,
-    nulls: NullBufferBuilder,
+    nulls: Option<NullBufferBuilder>,
 }
 
 impl<T: ArrowPrimitiveType> PrimitiveBucket<T> {
     fn new() -> Self {
         Self {
             values: Vec::new(),
-            nulls: NullBufferBuilder::new(0),
+            nulls: None,
         }
     }
 
     #[inline]
     fn finish(&mut self, data_type: &DataType) -> ArrayRef {
         let values = ScalarBuffer::from(std::mem::take(&mut self.values));
-        let nulls = self.nulls.finish();
+        let nulls = self.nulls.take().and_then(|mut nb| nb.finish());
         let array =
             PrimitiveArray::<T>::new(values, nulls).with_data_type(data_type.clone());
         Arc::new(array)
@@ -114,7 +118,11 @@ impl<T: ArrowPrimitiveType> PrimitiveBucket<T> {
         self.values
             .capacity()
             .saturating_mul(size_of::<T::Native>())
-            .saturating_add(self.nulls.allocated_size())
+            .saturating_add(
+                self.nulls
+                    .as_ref()
+                    .map_or(0, NullBufferBuilder::allocated_size),
+            )
     }
 }
 
@@ -138,26 +146,49 @@ fn scatter_primitive<T: ArrowPrimitiveType>(
         })?;
     let src = array.values();
     let elem_bytes = size_of::<T::Native>();
-    if let Some(nulls) = array.nulls() {
-        for (row, &b) in bucket_ids.iter().enumerate() {
-            if b == SKIP_BUCKET {
-                continue;
+    if array.null_count() == 0 {
+        if buckets.iter().all(|b| b.nulls.is_none()) {
+            // Non-null fast path: skip `NullBufferBuilder` completely.
+            for (row, &b) in bucket_ids.iter().enumerate() {
+                if b == SKIP_BUCKET {
+                    continue;
+                }
+                let idx = b as usize;
+                buckets[idx].values.push(src[row]);
+                bucket_bytes[idx] += elem_bytes;
             }
-            let idx = b as usize;
-            let dst = &mut buckets[idx];
-            dst.values.push(src[row]);
-            dst.nulls.append(nulls.is_valid(row));
-            bucket_bytes[idx] += elem_bytes;
+        } else {
+            for (row, &b) in bucket_ids.iter().enumerate() {
+                if b == SKIP_BUCKET {
+                    continue;
+                }
+                let idx = b as usize;
+                let dst = &mut buckets[idx];
+                dst.values.push(src[row]);
+                if let Some(nb) = &mut dst.nulls {
+                    nb.append_non_null();
+                }
+                bucket_bytes[idx] += elem_bytes;
+            }
         }
-    } else {
+    } else if let Some(nulls) = array.nulls() {
         for (row, &b) in bucket_ids.iter().enumerate() {
             if b == SKIP_BUCKET {
                 continue;
             }
             let idx = b as usize;
             let dst = &mut buckets[idx];
+            let is_valid = nulls.is_valid(row);
+            if let Some(nb) = &mut dst.nulls {
+                nb.append(is_valid);
+            } else if !is_valid {
+                let prior_len = dst.values.len();
+                let mut nb = NullBufferBuilder::new(prior_len + 1);
+                nb.append_n_non_nulls(prior_len);
+                nb.append_null();
+                dst.nulls = Some(nb);
+            }
             dst.values.push(src[row]);
-            dst.nulls.append_non_null();
             bucket_bytes[idx] += elem_bytes;
         }
     }
@@ -1231,6 +1262,59 @@ mod tests {
             .unwrap();
         assert_eq!(u1.len(), 1);
         assert!(u1.is_null(0));
+        assert_eq!(table.estimated_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_scatter_primitive_non_null_fast_path_and_lazy_nulls() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let mut table = DirectRadixScatterTable::try_new(Arc::clone(&schema), 2)?;
+
+        // Batch 1: purely non-null -> takes non-null fast path, no NullBufferBuilder allocated.
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+        )?;
+        table.scatter_batch(&b1, &[0, 1, 0], &[1, 2, 3])?;
+
+        // Batch 2: introduces a null into bucket 0 only (bucket 1 stays non-null).
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![None, Some(40), Some(50)]))],
+        )?;
+        table.scatter_batch(&b2, &[0, 0, 1], &[4, 5, 6])?;
+
+        // Batch 3: purely non-null again -> appends non-null to bucket 0's materialized
+        // NullBufferBuilder and skips NullBufferBuilder for bucket 1.
+        let b3 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![60, 70]))],
+        )?;
+        table.scatter_batch(&b3, &[0, 1], &[7, 8])?;
+
+        let (out0, h0) = table.take_bucket(0)?.expect("bucket 0 non-empty");
+        assert_eq!(h0, vec![1, 3, 4, 5, 7]);
+        let col0 = out0
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            col0.iter().collect::<Vec<_>>(),
+            vec![Some(10), Some(30), None, Some(40), Some(60)]
+        );
+
+        let (out1, h1) = table.take_bucket(1)?.expect("bucket 1 non-empty");
+        assert_eq!(h1, vec![2, 6, 8]);
+        let col1 = out1
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(col1.null_count(), 0);
+        assert!(col1.nulls().is_none());
+        assert_eq!(col1.values(), &[20, 50, 70]);
         assert_eq!(table.estimated_bytes(), 0);
         Ok(())
     }

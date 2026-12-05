@@ -123,37 +123,39 @@ const RADIX_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// low-cardinality (`StreamingTwoLevel`) vs high-cardinality (`DirectRadix`).
 const CARDINALITY_SAMPLE_ROWS: usize = 4_096;
 
-/// Distinct-key ratio threshold (`distinct / rows >= 35 / 100`) above which the
-/// hub routes execution through the Direct 256-Bucket Radix Engine instead of
+/// Distinct-key ratio threshold (`distinct / rows >= 15 / 100`) above which the
+/// hub routes execution through the Direct 512-Bucket Radix Engine instead of
 /// building giant Partial hash tables.
-const DIRECT_RADIX_MIN_DISTINCT_NUMERATOR: usize = 35;
+const DIRECT_RADIX_MIN_DISTINCT_NUMERATOR: usize = 15;
 const DIRECT_RADIX_MIN_DISTINCT_DENOMINATOR: usize = 100;
 
 /// Per-bucket row flush threshold in [`DirectRadixScatterTable`].
-const DIRECT_BUCKET_FLUSH_ROWS: usize = 4_096;
+const DIRECT_BUCKET_FLUSH_ROWS: usize = 8_192;
 
 /// Per-bucket byte flush threshold in [`DirectRadixScatterTable`].
-const DIRECT_BUCKET_FLUSH_BYTES: usize = 256 * 1024;
+const DIRECT_BUCKET_FLUSH_BYTES: usize = 512 * 1024;
 
 /// Maximum staging bytes held by one worker across all radix buckets before
 /// flushing the largest staged buckets to shared hub buckets.
-const DIRECT_WORKER_MAX_STAGING_BYTES: usize = 16 * 1024 * 1024;
+const DIRECT_WORKER_MAX_STAGING_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum rows scattered in a single pass before checking worker staging
 /// budgets and flushing completed buckets.
 const DIRECT_SCATTER_SLICE_ROWS: usize = 8_192;
 
+/// Target total radix buckets across all output partitions for the Direct Radix
+/// Engine (`P * sub_buckets_per_partition`, e.g. `16 * 32 = 512`) so active
+/// Phase-2 hash tables stay L3-cache resident.
+const DIRECT_RADIX_TARGET_TOTAL_BUCKETS: usize = 512;
+
 /// Computes the power-of-two number of radix sub-buckets per output partition
-/// so total buckets `num_output_partitions * sub_buckets` is at least 256
-/// (e.g. `16 * 16 = 256`, `8 * 32 = 256`, `4 * 64 = 256`).
+/// so total buckets `num_output_partitions * sub_buckets` targets
+/// [`DIRECT_RADIX_TARGET_TOTAL_BUCKETS`] (clamped to `1..=64` sub-buckets per
+/// partition, e.g. `16 * 32 = 512`, `8 * 64 = 512`, `32 * 16 = 512`).
 #[inline]
 fn compute_direct_sub_buckets(num_output_partitions: usize) -> usize {
-    if num_output_partitions >= 16 {
-        16
-    } else {
-        let target = 256_usize.div_ceil(num_output_partitions.max(1));
-        target.next_power_of_two().clamp(16, 64)
-    }
+    let target = DIRECT_RADIX_TARGET_TOTAL_BUCKETS.div_ceil(num_output_partitions.max(1));
+    target.next_power_of_two().clamp(1, 64)
 }
 
 /// Returns `true` if the `FinalPartitioned -> Repartition(Hash) -> Partial`
@@ -1862,7 +1864,12 @@ fn scatter_raw_batch_and_flush(
 
     let num_parts = direct_state.num_output_partitions;
     let sub_per_part = direct_state.sub_buckets_per_partition;
-    let sub_shift = 64 - sub_per_part.trailing_zeros();
+    let sub_shift = if sub_per_part > 1 {
+        64 - sub_per_part.trailing_zeros()
+    } else {
+        0
+    };
+    let sub_mask = (sub_per_part - 1) as u64;
     let is_pow2 = num_parts.is_power_of_two();
     let part_mask = (num_parts - 1) as u64;
     let num_parts_u64 = num_parts as u64;
@@ -1918,7 +1925,7 @@ fn scatter_raw_batch_and_flush(
             for &h in hashes_buf.iter() {
                 let part = (h & part_mask) as usize;
                 if open_flags[part] {
-                    let sub = (h >> sub_shift) as usize;
+                    let sub = ((h >> sub_shift) & sub_mask) as usize;
                     bucket_ids_buf.push((part * sub_per_part + sub) as u32);
                     mixed_hashes_buf.push(mix_repartition_hash(h));
                 } else {
@@ -1930,7 +1937,7 @@ fn scatter_raw_batch_and_flush(
             for &h in hashes_buf.iter() {
                 let part = (h % num_parts_u64) as usize;
                 if open_flags[part] {
-                    let sub = (h >> sub_shift) as usize;
+                    let sub = ((h >> sub_shift) & sub_mask) as usize;
                     bucket_ids_buf.push((part * sub_per_part + sub) as u32);
                     mixed_hashes_buf.push(mix_repartition_hash(h));
                 } else {
@@ -7018,7 +7025,7 @@ mod tests {
             Field::new("v", DataType::Int64, false),
         ]));
 
-        // 2 workers × 8,192 rows with 800 distinct keys (ratio = 0.195 < 0.35)
+        // 2 workers × 8,192 rows with 200 distinct keys (ratio = 200/4096 = 4.9% < 15%)
         // => MUST stay on `StreamingTwoLevel`.
         let mut expected: HashMap<i64, i64> = HashMap::new();
         let mut partitions = Vec::new();
@@ -7026,7 +7033,7 @@ mod tests {
             let mut ks = Vec::with_capacity(8_192);
             let mut vs = Vec::with_capacity(8_192);
             for r in 0..8_192usize {
-                let k = (r % 800) as i64;
+                let k = (r % 200) as i64;
                 let v = (p as i64) + 1;
                 *expected.entry(k).or_insert(0) += v;
                 ks.push(k);
@@ -7552,6 +7559,9 @@ mod tests {
             Arc::clone(&schema),
         )?);
 
+        assert_eq!(compute_direct_sub_buckets(16), 32);
+        assert_eq!(compute_direct_sub_buckets(8), 64);
+        assert_eq!(compute_direct_sub_buckets(512), 1);
         assert!(can_use_direct_radix_engine(&final_agg, &partial, 4));
         assert!(!can_use_direct_radix_engine(&final_agg, &partial, 0));
         assert!(!can_use_direct_radix_engine(
@@ -7562,7 +7572,7 @@ mod tests {
         assert!(!can_use_direct_radix_engine(
             &final_agg,
             &partial,
-            (SKIP_BUCKET as usize / 16) + 1
+            SKIP_BUCKET as usize
         ));
         Ok(())
     }

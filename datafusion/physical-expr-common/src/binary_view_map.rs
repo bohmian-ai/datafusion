@@ -12,8 +12,7 @@ use arrow::array::{
 };
 use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::{BinaryViewType, ByteViewType, DataType, StringViewType};
-use datafusion_common::hash_utils::RandomState;
-use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::hash_utils::{RandomState, create_local_hashes};
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{Result, exec_err};
 use std::fmt::Debug;
@@ -832,7 +831,7 @@ where
         };
 
         let len = table.len();
-        let per_bucket_cap = (len / NUM_BUCKETS).max(16);
+        let per_bucket_cap = ((len / 128).max(64)).next_power_of_two();
         let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
         for _ in 0..NUM_BUCKETS {
             buckets_vec.push(FlatTagTable::with_capacity(per_bucket_cap));
@@ -1136,8 +1135,8 @@ where
             let batch_hashes = &mut self.hashes_buffer;
             batch_hashes.clear();
             batch_hashes.resize(values.len(), 0);
-            create_hashes([values], &self.random_state, batch_hashes)
-                // hash is supported for all types and create_hashes only
+            create_local_hashes([values], &self.random_state, batch_hashes)
+                // hash is supported for all types and create_local_hashes only
                 // returns errors for unsupported types
                 .unwrap();
             batch_hashes.as_slice()

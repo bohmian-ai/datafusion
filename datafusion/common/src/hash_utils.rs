@@ -90,6 +90,132 @@ pub fn combine_hashes(l: u64, r: u64) -> u64 {
     hash.wrapping_mul(37).wrapping_add(r)
 }
 
+#[cfg(target_arch = "x86_64")]
+static HAS_AES_NI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::arch::is_x86_feature_detected!("aes")
+        && std::arch::is_x86_feature_detected!("sse2")
+});
+
+/// Hardware-accelerated 64-bit byte-slice hasher using AES-NI (`_mm_aesenc_si128`)
+/// with 4-lane 64-byte unrolling, a sound zero-padded stack buffer for `< 16B`
+/// tails, and GxHash-style 4-round AES finalization.
+///
+/// # Safety
+/// Caller must ensure `aes` and `sse2` CPU features are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+#[inline]
+unsafe fn hash_bytes_aesni(bytes: &[u8], seed: u64) -> u64 {
+    use std::arch::x86_64::{
+        __m128i, _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_set_epi64x,
+    };
+
+    #[inline(always)]
+    unsafe fn load_u128(ptr: *const u8) -> __m128i {
+        // SAFETY: Caller guarantees 16 readable bytes at `ptr`; `[u8; 16]` has alignment 1.
+        let chunk: [u8; 16] = unsafe { std::ptr::read_unaligned(ptr.cast::<[u8; 16]>()) };
+        // SAFETY: `[u8; 16]` and `__m128i` are both 16-byte POD values.
+        unsafe { std::mem::transmute::<[u8; 16], __m128i>(chunk) }
+    }
+
+    const KEY1_LO: i64 = 0x9E37_79B9_7F4A_7C15_u64 as i64;
+    const KEY1_HI: i64 = 0xBF58_476D_1CE4_E5B9_u64 as i64;
+    const KEY2_LO: i64 = 0x94D0_49BB_1331_11EB_u64 as i64;
+    const KEY2_HI: i64 = 0xD6E8_FEB8_6659_FD93_u64 as i64;
+    const KEY3_LO: i64 = 0xA076_1D64_78BD_642F_u64 as i64;
+    const KEY3_HI: i64 = 0xE703_7ED1_A0B4_28DB_u64 as i64;
+    const KEY4_LO: i64 = 0x8EBC_6AF0_9C88_C6E3_u64 as i64;
+    const KEY4_HI: i64 = 0x5899_65CC_7537_4CC3_u64 as i64;
+
+    let len = bytes.len();
+    let mut state = _mm_set_epi64x(len as i64, seed as i64);
+    let k1 = _mm_set_epi64x(KEY1_HI, KEY1_LO);
+    let k2 = _mm_set_epi64x(KEY2_HI, KEY2_LO);
+
+    let mut ptr = bytes.as_ptr();
+    let mut remaining = len;
+
+    if remaining >= 64 {
+        let mut s0 = state;
+        let mut s1 = _mm_aesenc_si128(state, k1);
+        let mut s2 = _mm_aesenc_si128(s1, k2);
+        let mut s3 = _mm_aesenc_si128(s2, k1);
+        while remaining >= 64 {
+            // SAFETY: `remaining >= 64`, so all four 16-byte unaligned loads are in-bounds.
+            let (v0, v1, v2, v3) = unsafe {
+                (
+                    load_u128(ptr),
+                    load_u128(ptr.add(16)),
+                    load_u128(ptr.add(32)),
+                    load_u128(ptr.add(48)),
+                )
+            };
+            s0 = _mm_aesenc_si128(s0, v0);
+            s1 = _mm_aesenc_si128(s1, v1);
+            s2 = _mm_aesenc_si128(s2, v2);
+            s3 = _mm_aesenc_si128(s3, v3);
+            // SAFETY: `remaining >= 64`, so advancing by 64 stays within `bytes`.
+            ptr = unsafe { ptr.add(64) };
+            remaining -= 64;
+        }
+        state = _mm_aesenc_si128(_mm_aesenc_si128(s0, s1), _mm_aesenc_si128(s2, s3));
+    }
+
+    while remaining >= 16 {
+        // SAFETY: `remaining >= 16`, so the 16-byte unaligned load is in-bounds.
+        let v = unsafe { load_u128(ptr) };
+        state = _mm_aesenc_si128(state, v);
+        // SAFETY: `remaining >= 16`, so advancing by 16 stays within `bytes`.
+        ptr = unsafe { ptr.add(16) };
+        remaining -= 16;
+    }
+
+    if remaining > 0 {
+        let mut tail = [0u8; 16];
+        // SAFETY: `remaining < 16` and `ptr` points to `remaining` readable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), remaining);
+        }
+        // SAFETY: `[u8; 16]` and `__m128i` are both 16-byte POD values.
+        let v = unsafe { std::mem::transmute::<[u8; 16], __m128i>(tail) };
+        state = _mm_aesenc_si128(state, v);
+    }
+
+    let k3 = _mm_set_epi64x(KEY3_HI, KEY3_LO);
+    let k4 = _mm_set_epi64x(KEY4_HI, KEY4_LO);
+    state = _mm_aesenc_si128(state, k1);
+    state = _mm_aesenc_si128(state, k2);
+    state = _mm_aesenc_si128(state, k3);
+    state = _mm_aesenc_si128(state, k4);
+    _mm_cvtsi128_si64(state) as u64
+}
+
+/// Fast, deterministic **process-local** 64-bit byte-slice hasher using
+/// runtime-dispatched AES-NI on `x86_64` and `foldhash` as a portable fallback.
+///
+/// Deterministic for any `(bytes, seed)` within the current process so equal
+/// string/binary values produce identical hashes across `Utf8`, `LargeUtf8`,
+/// `Utf8View`, `Binary`, `LargeBinary`, and `BinaryView`.
+///
+/// # Process-local only
+///
+/// Because the algorithm depends on host CPU features (AES-NI vs `foldhash`),
+/// hashes produced by this function are **not** portable across heterogeneous
+/// machines and must **not** be used for distributed partitioning
+/// (`RepartitionExec`), network exchanges, or persisted/mergeable sketches such
+/// as HyperLogLog. Use [`create_hashes`] when portable hashes are required.
+#[inline]
+pub fn hash_bytes_fast(bytes: &[u8], seed: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if *HAS_AES_NI {
+            // SAFETY: `HAS_AES_NI` verified both `aes` and `sse2` CPU features.
+            return unsafe { hash_bytes_aesni(bytes, seed) };
+        }
+    }
+    RandomState::with_seed(seed).hash_one(bytes)
+}
+
 /// Maximum size for the thread-local hash buffer before truncation (4MB = 524,288 u64 elements).
 /// The goal of this is to avoid unbounded memory growth that would appear as a memory leak.
 /// We allow temporary allocations beyond this size, but after use the buffer is truncated
@@ -416,6 +542,113 @@ fn hash_array<T>(
     }
 }
 
+/// Hashes one byte/string array (`Utf8`, `LargeUtf8`, `Binary`, `LargeBinary`)
+/// using [`hash_bytes_fast`] for **process-local** hash tables only.
+#[cfg(not(feature = "force_hash_collisions"))]
+fn hash_array_bytes_local<T>(
+    array: &T,
+    random_state: &impl HashState,
+    hashes_buffer: &mut [u64],
+    rehash: bool,
+) where
+    T: ArrayAccessor,
+    T::Item: AsRef<[u8]>,
+{
+    assert_eq!(
+        hashes_buffer.len(),
+        array.len(),
+        "hashes_buffer and array should be of equal length"
+    );
+
+    let seed = random_state.hash_one(0u64);
+
+    #[cfg(target_arch = "x86_64")]
+    if *HAS_AES_NI {
+        // SAFETY: `HAS_AES_NI` verified both `aes` and `sse2` CPU features.
+        unsafe {
+            hash_array_bytes_aesni(array, seed, hashes_buffer, rehash);
+        }
+        return;
+    }
+
+    hash_array_bytes_fallback(array, seed, hashes_buffer, rehash);
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "force_hash_collisions")))]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn hash_array_bytes_aesni<T>(
+    array: &T,
+    seed: u64,
+    hashes_buffer: &mut [u64],
+    rehash: bool,
+) where
+    T: ArrayAccessor,
+    T::Item: AsRef<[u8]>,
+{
+    if array.null_count() == 0 {
+        if rehash {
+            for (i, hash) in hashes_buffer.iter_mut().enumerate() {
+                let value = unsafe { array.value_unchecked(i) };
+                let h = unsafe { hash_bytes_aesni(value.as_ref(), seed) };
+                *hash = combine_hashes(h, *hash);
+            }
+        } else {
+            for (i, hash) in hashes_buffer.iter_mut().enumerate() {
+                let value = unsafe { array.value_unchecked(i) };
+                *hash = unsafe { hash_bytes_aesni(value.as_ref(), seed) };
+            }
+        }
+    } else if rehash {
+        for i in array.nulls().unwrap().valid_indices() {
+            let value = unsafe { array.value_unchecked(i) };
+            let h = unsafe { hash_bytes_aesni(value.as_ref(), seed) };
+            hashes_buffer[i] = combine_hashes(h, hashes_buffer[i]);
+        }
+    } else {
+        for i in array.nulls().unwrap().valid_indices() {
+            let value = unsafe { array.value_unchecked(i) };
+            hashes_buffer[i] = unsafe { hash_bytes_aesni(value.as_ref(), seed) };
+        }
+    }
+}
+
+#[cfg(not(feature = "force_hash_collisions"))]
+fn hash_array_bytes_fallback<T>(
+    array: &T,
+    seed: u64,
+    hashes_buffer: &mut [u64],
+    rehash: bool,
+) where
+    T: ArrayAccessor,
+    T::Item: AsRef<[u8]>,
+{
+    let state = RandomState::with_seed(seed);
+    if array.null_count() == 0 {
+        if rehash {
+            for (i, hash) in hashes_buffer.iter_mut().enumerate() {
+                let value = unsafe { array.value_unchecked(i) };
+                *hash = combine_hashes(state.hash_one(value.as_ref()), *hash);
+            }
+        } else {
+            for (i, hash) in hashes_buffer.iter_mut().enumerate() {
+                let value = unsafe { array.value_unchecked(i) };
+                *hash = state.hash_one(value.as_ref());
+            }
+        }
+    } else if rehash {
+        for i in array.nulls().unwrap().valid_indices() {
+            let value = unsafe { array.value_unchecked(i) };
+            hashes_buffer[i] =
+                combine_hashes(state.hash_one(value.as_ref()), hashes_buffer[i]);
+        }
+    } else {
+        for i in array.nulls().unwrap().valid_indices() {
+            let value = unsafe { array.value_unchecked(i) };
+            hashes_buffer[i] = state.hash_one(value.as_ref());
+        }
+    }
+}
+
 /// Hash a StringView or BytesView array
 ///
 /// Templated to optimize inner loop based on presence of nulls and external buffers.
@@ -504,6 +737,159 @@ fn hash_string_view_array_inner<
     }
 }
 
+/// Process-local StringView / BinaryView hashing backed by [`hash_bytes_fast`].
+#[cfg(not(feature = "force_hash_collisions"))]
+#[inline(never)]
+fn hash_string_view_array_inner_local<
+    T: ByteViewType,
+    const HAS_NULLS: bool,
+    const HAS_BUFFERS: bool,
+    const REHASH: bool,
+>(
+    array: &GenericByteViewArray<T>,
+    random_state: &impl HashState,
+    hashes_buffer: &mut [u64],
+) {
+    assert_eq!(
+        hashes_buffer.len(),
+        array.len(),
+        "hashes_buffer and array should be of equal length"
+    );
+
+    let seed = random_state.hash_one(0u64);
+
+    #[cfg(target_arch = "x86_64")]
+    if *HAS_AES_NI {
+        // SAFETY: `HAS_AES_NI` verified both `aes` and `sse2` CPU features.
+        unsafe {
+            hash_string_view_array_inner_aesni::<T, HAS_NULLS, HAS_BUFFERS, REHASH>(
+                array,
+                seed,
+                hashes_buffer,
+            );
+        }
+        return;
+    }
+
+    let state = RandomState::with_seed(seed);
+    let buffers = array.data_buffers();
+    let view_bytes = |view_len: u32, view: u128| {
+        let view = ByteView::from(view);
+        let offset = view.offset as usize;
+        // SAFETY: view is a valid view as it came from the array
+        unsafe {
+            let data = buffers.get_unchecked(view.buffer_index as usize);
+            data.get_unchecked(offset..offset + view_len as usize)
+        }
+    };
+
+    const PREFETCH_DISTANCE: usize = 16;
+    let views = array.views();
+    let hashes_and_views = hashes_buffer.iter_mut().zip(views.iter());
+    for (i, (hash, &v)) in hashes_and_views.enumerate() {
+        if HAS_BUFFERS && let Some(&next_v) = views.get(i + PREFETCH_DISTANCE) {
+            let next_len = next_v as u32;
+            if next_len > 12 {
+                let next_bv = ByteView::from(next_v);
+                if let Some(buf) = buffers.get(next_bv.buffer_index as usize) {
+                    let off = next_bv.offset as usize;
+                    if off < buf.len() {
+                        #[cfg(target_arch = "x86_64")]
+                        // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                buf.as_ptr().add(off).cast::<i8>(),
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let _ = (buf, off);
+                    }
+                }
+            }
+        }
+        if HAS_NULLS && array.is_null(i) {
+            continue;
+        }
+        let view_len = v as u32;
+        let h = if !HAS_BUFFERS || view_len <= 12 {
+            let inline = v.to_le_bytes();
+            state.hash_one(&inline[4..4 + view_len as usize])
+        } else {
+            state.hash_one(view_bytes(view_len, v))
+        };
+        if REHASH {
+            *hash = combine_hashes(h, *hash);
+        } else {
+            *hash = h;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "force_hash_collisions")))]
+#[target_feature(enable = "aes,sse2")]
+#[inline(never)]
+unsafe fn hash_string_view_array_inner_aesni<
+    T: ByteViewType,
+    const HAS_NULLS: bool,
+    const HAS_BUFFERS: bool,
+    const REHASH: bool,
+>(
+    array: &GenericByteViewArray<T>,
+    seed: u64,
+    hashes_buffer: &mut [u64],
+) {
+    let buffers = array.data_buffers();
+    let view_bytes = |view_len: u32, view: u128| {
+        let view = ByteView::from(view);
+        let offset = view.offset as usize;
+        // SAFETY: view is a valid view as it came from the array
+        unsafe {
+            let data = buffers.get_unchecked(view.buffer_index as usize);
+            data.get_unchecked(offset..offset + view_len as usize)
+        }
+    };
+
+    const PREFETCH_DISTANCE: usize = 16;
+    let views = array.views();
+    let hashes_and_views = hashes_buffer.iter_mut().zip(views.iter());
+    for (i, (hash, &v)) in hashes_and_views.enumerate() {
+        if HAS_BUFFERS && let Some(&next_v) = views.get(i + PREFETCH_DISTANCE) {
+            let next_len = next_v as u32;
+            if next_len > 12 {
+                let next_bv = ByteView::from(next_v);
+                if let Some(buf) = buffers.get(next_bv.buffer_index as usize) {
+                    let off = next_bv.offset as usize;
+                    if off < buf.len() {
+                        // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                buf.as_ptr().add(off).cast::<i8>(),
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if HAS_NULLS && array.is_null(i) {
+            continue;
+        }
+        let view_len = v as u32;
+        let h = if !HAS_BUFFERS || view_len <= 12 {
+            let inline = v.to_le_bytes();
+            unsafe { hash_bytes_aesni(&inline[4..4 + view_len as usize], seed) }
+        } else {
+            unsafe { hash_bytes_aesni(view_bytes(view_len, v), seed) }
+        };
+        if REHASH {
+            *hash = combine_hashes(h, *hash);
+        } else {
+            *hash = h;
+        }
+    }
+}
+
 /// Builds hash values for array views and writes them into `hashes_buffer`
 /// If `rehash==true` this combines the previous hash value in the buffer
 /// with the new hash using `combine_hashes`
@@ -560,6 +946,76 @@ fn hash_generic_byte_view_array<T: ByteViewType>(
             hashes_buffer,
         ),
         (true, true, true) => hash_string_view_array_inner::<T, true, true, true>(
+            array,
+            random_state,
+            hashes_buffer,
+        ),
+    }
+}
+
+/// Process-local variant of [`hash_generic_byte_view_array`] backed by
+/// [`hash_bytes_fast`] (AES-NI on `x86_64`, `foldhash` fallback elsewhere).
+#[cfg(not(feature = "force_hash_collisions"))]
+fn hash_generic_byte_view_array_local<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+    random_state: &impl HashState,
+    hashes_buffer: &mut [u64],
+    rehash: bool,
+) {
+    match (
+        array.null_count() != 0,
+        !array.data_buffers().is_empty(),
+        rehash,
+    ) {
+        (false, false, false) => hash_string_view_array_inner_local::<
+            T,
+            false,
+            false,
+            false,
+        >(array, random_state, hashes_buffer),
+        (false, false, true) => {
+            hash_string_view_array_inner_local::<T, false, false, true>(
+                array,
+                random_state,
+                hashes_buffer,
+            )
+        }
+        (false, true, false) => {
+            hash_string_view_array_inner_local::<T, false, true, false>(
+                array,
+                random_state,
+                hashes_buffer,
+            )
+        }
+        (false, true, true) => {
+            hash_string_view_array_inner_local::<T, false, true, true>(
+                array,
+                random_state,
+                hashes_buffer,
+            )
+        }
+        (true, false, false) => {
+            hash_string_view_array_inner_local::<T, true, false, false>(
+                array,
+                random_state,
+                hashes_buffer,
+            )
+        }
+        (true, false, true) => {
+            hash_string_view_array_inner_local::<T, true, false, true>(
+                array,
+                random_state,
+                hashes_buffer,
+            )
+        }
+        (true, true, false) => {
+            hash_string_view_array_inner_local::<T, true, true, false>(
+                array,
+                random_state,
+                hashes_buffer,
+            )
+        }
+        (true, true, true) => hash_string_view_array_inner_local::<T, true, true, true>(
             array,
             random_state,
             hashes_buffer,
@@ -1268,6 +1724,71 @@ fn hash_single_array(
     Ok(())
 }
 
+/// Process-local variant of `hash_single_array` that uses [`hash_bytes_fast`]
+/// (AES-NI on `x86_64`) for byte/string and byte-view arrays.
+#[cfg(not(feature = "force_hash_collisions"))]
+fn hash_single_array_local(
+    array: &dyn Array,
+    random_state: &impl HashState,
+    hashes_buffer: &mut [u64],
+    rehash: bool,
+) -> Result<()> {
+    match array.data_type() {
+        DataType::Utf8 => hash_array_bytes_local(
+            &as_string_array(array)?,
+            random_state,
+            hashes_buffer,
+            rehash,
+        ),
+        DataType::Utf8View => hash_generic_byte_view_array_local(
+            as_string_view_array(array)?,
+            random_state,
+            hashes_buffer,
+            rehash,
+        ),
+        DataType::LargeUtf8 => hash_array_bytes_local(
+            &as_largestring_array(array),
+            random_state,
+            hashes_buffer,
+            rehash,
+        ),
+        DataType::Binary => hash_array_bytes_local(
+            &as_generic_binary_array::<i32>(array)?,
+            random_state,
+            hashes_buffer,
+            rehash,
+        ),
+        DataType::BinaryView => hash_generic_byte_view_array_local(
+            as_binary_view_array(array)?,
+            random_state,
+            hashes_buffer,
+            rehash,
+        ),
+        DataType::LargeBinary => hash_array_bytes_local(
+            &as_generic_binary_array::<i64>(array)?,
+            random_state,
+            hashes_buffer,
+            rehash,
+        ),
+        _ => hash_single_array(array, random_state, hashes_buffer, rehash)?,
+    }
+    Ok(())
+}
+
+/// Test version of `hash_single_array_local` that forces all hashes to collide to zero.
+#[cfg(feature = "force_hash_collisions")]
+fn hash_single_array_local(
+    _array: &dyn Array,
+    _random_state: &impl HashState,
+    hashes_buffer: &mut [u64],
+    _rehash: bool,
+) -> Result<()> {
+    for hash in hashes_buffer.iter_mut() {
+        *hash = 0
+    }
+    Ok(())
+}
+
 /// Something that can be returned as a `&dyn Array`.
 ///
 /// We want `create_hashes` to accept either `&dyn Array` or `ArrayRef`,
@@ -1322,6 +1843,43 @@ where
         // combine hashes with `combine_hashes` for all columns besides the first
         let rehash = i >= 1;
         hash_single_array(array.as_dyn_array(), random_state, hashes_buffer, rehash)?;
+    }
+    Ok(hashes_buffer)
+}
+
+/// Creates **process-local** hash values for every row, using hardware-accelerated
+/// byte hashing ([`hash_bytes_fast`]) for `Utf8`, `LargeUtf8`, `Utf8View`,
+/// `Binary`, `LargeBinary`, and `BinaryView` arrays.
+///
+/// The number of rows to hash is determined by `hashes_buffer.len()`.
+/// `hashes_buffer` should be pre-sized appropriately.
+///
+/// # Process-local only
+///
+/// Byte/string hashes depend on host CPU features (AES-NI on `x86_64` vs
+/// `foldhash` fallback) and are **not** guaranteed to match [`create_hashes`]
+/// or another machine's output. Only use this for strictly process-local hash
+/// tables (such as `ArrowBytesViewMap`) that never exchange hashes across
+/// workers or persist them. Use [`create_hashes`] for `RepartitionExec`,
+/// distributed joins, and mergeable sketches (e.g. HyperLogLog).
+pub fn create_local_hashes<'a, I, T>(
+    arrays: I,
+    random_state: &impl HashState,
+    hashes_buffer: &'a mut [u64],
+) -> Result<&'a mut [u64]>
+where
+    I: IntoIterator<Item = T>,
+    T: AsDynArray,
+{
+    for (i, array) in arrays.into_iter().enumerate() {
+        // combine hashes with `combine_hashes` for all columns besides the first
+        let rehash = i >= 1;
+        hash_single_array_local(
+            array.as_dyn_array(),
+            random_state,
+            hashes_buffer,
+            rehash,
+        )?;
     }
     Ok(hashes_buffer)
 }
@@ -2672,5 +3230,230 @@ mod tests {
         assert_eq!(primitive_hashes, run_hashes);
 
         Ok(())
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn test_hash_bytes_fast_cross_type_parity() -> Result<()> {
+        let random_state = RandomState::with_seed(42);
+        let seed = random_state.hash_one(0u64);
+
+        // Cover empty, inline (<=12B), short (13..15B), exact 16B, medium (17..63B),
+        // exact 64B, and long (65..1024B) strings, plus None.
+        let owned_strings: Vec<Option<String>> = vec![
+            Some(String::new()),
+            Some("a".to_string()),
+            Some("short".to_string()),
+            Some("123456789012".to_string()),    // 12 bytes (max inline)
+            Some("1234567890123".to_string()),   // 13 bytes
+            Some("123456789012345".to_string()), // 15 bytes
+            Some("1234567890123456".to_string()), // 16 bytes (exact 1 AES block)
+            Some("12345678901234567".to_string()), // 17 bytes
+            None,
+            Some("x".repeat(63)),
+            Some("y".repeat(64)), // exact 4-lane 64B block
+            Some("z".repeat(65)),
+            Some("https://clickbench.example.com/news/2026/article/1234567890?ref=home&utm_source=bench".to_string()),
+            Some("a".repeat(1024)),
+        ];
+        let str_refs: Vec<Option<&str>> =
+            owned_strings.iter().map(|s| s.as_deref()).collect();
+        let byte_refs: Vec<Option<&[u8]>> = owned_strings
+            .iter()
+            .map(|s| s.as_deref().map(str::as_bytes))
+            .collect();
+
+        let utf8: ArrayRef = Arc::new(StringArray::from(str_refs.clone()));
+        let large_utf8: ArrayRef = Arc::new(LargeStringArray::from(str_refs.clone()));
+        let utf8_view: ArrayRef = Arc::new(StringViewArray::from(str_refs));
+        let binary: ArrayRef = Arc::new(BinaryArray::from(byte_refs.clone()));
+        let large_binary: ArrayRef = Arc::new(LargeBinaryArray::from(byte_refs.clone()));
+        let binary_view: ArrayRef = Arc::new(BinaryViewArray::from(byte_refs));
+
+        let n = owned_strings.len();
+        let mut h_utf8 = vec![0u64; n];
+        let mut h_large_utf8 = vec![0u64; n];
+        let mut h_utf8_view = vec![0u64; n];
+        let mut h_binary = vec![0u64; n];
+        let mut h_large_binary = vec![0u64; n];
+        let mut h_binary_view = vec![0u64; n];
+
+        create_local_hashes([&utf8], &random_state, &mut h_utf8)?;
+        create_local_hashes([&large_utf8], &random_state, &mut h_large_utf8)?;
+        create_local_hashes([&utf8_view], &random_state, &mut h_utf8_view)?;
+        create_local_hashes([&binary], &random_state, &mut h_binary)?;
+        create_local_hashes([&large_binary], &random_state, &mut h_large_binary)?;
+        create_local_hashes([&binary_view], &random_state, &mut h_binary_view)?;
+
+        assert_eq!(h_utf8, h_large_utf8);
+        assert_eq!(h_utf8, h_utf8_view);
+        assert_eq!(h_utf8, h_binary);
+        assert_eq!(h_utf8, h_large_binary);
+        assert_eq!(h_utf8, h_binary_view);
+
+        // Verify direct `hash_bytes_fast` parity and null handling.
+        for (i, val) in owned_strings.iter().enumerate() {
+            match val {
+                Some(s) => assert_eq!(h_utf8[i], hash_bytes_fast(s.as_bytes(), seed)),
+                None => assert_eq!(h_utf8[i], 0),
+            }
+        }
+
+        // Trailing zero bytes must produce distinct hashes from shorter prefixes.
+        assert_ne!(
+            hash_bytes_fast(b"abc", seed),
+            hash_bytes_fast(b"abc\0", seed)
+        );
+        assert_ne!(hash_bytes_fast(b"", seed), hash_bytes_fast(b"\0", seed));
+
+        // Multi-column rehash parity across Utf8, LargeUtf8, and Utf8View.
+        let int_col: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
+        let mut m_utf8 = vec![0u64; n];
+        let mut m_large_utf8 = vec![0u64; n];
+        let mut m_utf8_view = vec![0u64; n];
+        create_local_hashes([&int_col, &utf8], &random_state, &mut m_utf8)?;
+        create_local_hashes([&int_col, &large_utf8], &random_state, &mut m_large_utf8)?;
+        create_local_hashes([&int_col, &utf8_view], &random_state, &mut m_utf8_view)?;
+        assert_eq!(m_utf8, m_large_utf8);
+        assert_eq!(m_utf8, m_utf8_view);
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn test_create_hashes_preserves_quality_random_state() -> Result<()> {
+        let quality = HLL_RANDOM_STATE;
+        let fast = RandomState::with_seed(0);
+
+        let str_vals = vec![
+            Some("short"),
+            None,
+            Some("longer than twelve bytes for out-of-line view"),
+        ];
+        let bin_vals: Vec<Option<&[u8]>> =
+            str_vals.iter().map(|s| s.map(str::as_bytes)).collect();
+
+        let utf8: ArrayRef = Arc::new(StringArray::from(str_vals.clone()));
+        let large_utf8: ArrayRef = Arc::new(LargeStringArray::from(str_vals.clone()));
+        let utf8_view: ArrayRef = Arc::new(StringViewArray::from(str_vals.clone()));
+        let binary: ArrayRef = Arc::new(BinaryArray::from(bin_vals.clone()));
+        let large_binary: ArrayRef = Arc::new(LargeBinaryArray::from(bin_vals.clone()));
+        let binary_view: ArrayRef = Arc::new(BinaryViewArray::from(bin_vals.clone()));
+
+        // Utf8 / LargeUtf8 / Binary / LargeBinary hash via the caller's QualityRandomState directly.
+        for arr in [&utf8, &large_utf8, &binary, &large_binary] {
+            let mut q_hashes = vec![0u64; str_vals.len()];
+            let mut f_hashes = vec![0u64; str_vals.len()];
+            create_hashes([arr], &quality, &mut q_hashes)?;
+            create_hashes([arr], &fast, &mut f_hashes)?;
+
+            for (i, val) in str_vals.iter().enumerate() {
+                match val {
+                    Some(s) => {
+                        let expected = if matches!(
+                            arr.data_type(),
+                            DataType::Utf8 | DataType::LargeUtf8
+                        ) {
+                            quality.hash_one(*s)
+                        } else {
+                            quality.hash_one(s.as_bytes())
+                        };
+                        assert_eq!(
+                            q_hashes[i],
+                            expected,
+                            "QualityRandomState not preserved for {}",
+                            arr.data_type()
+                        );
+                        assert_ne!(
+                            q_hashes[i],
+                            f_hashes[i],
+                            "QualityRandomState unexpectedly matched fast RandomState for {}",
+                            arr.data_type()
+                        );
+                    }
+                    None => assert_eq!(q_hashes[i], 0),
+                }
+            }
+        }
+
+        // Utf8View / BinaryView also use the caller's QualityRandomState directly
+        // (and match `create_hashes_with_hasher` with `QualityRandomState`).
+        for arr in [&utf8_view, &binary_view] {
+            let mut q_hashes = vec![0u64; str_vals.len()];
+            let mut expected = vec![0u64; str_vals.len()];
+            let mut f_hashes = vec![0u64; str_vals.len()];
+            create_hashes([arr], &quality, &mut q_hashes)?;
+            create_hashes_with_hasher([arr], &quality, &mut expected)?;
+            create_hashes([arr], &fast, &mut f_hashes)?;
+
+            assert_eq!(
+                q_hashes,
+                expected,
+                "QualityRandomState not preserved for {}",
+                arr.data_type()
+            );
+            assert_ne!(
+                q_hashes[0],
+                f_hashes[0],
+                "QualityRandomState unexpectedly matched fast RandomState for inline {}",
+                arr.data_type()
+            );
+            assert_ne!(
+                q_hashes[2],
+                f_hashes[2],
+                "QualityRandomState unexpectedly matched fast RandomState for out-of-line {}",
+                arr.data_type()
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn test_hash_bytes_fast_url_distribution_and_avalanche() {
+        let seed = RandomState::with_seed(0).hash_one(0u64);
+        const N: usize = 10_000;
+        let mut seen = std::collections::HashSet::with_capacity(N);
+        let mut bit_counts = [0usize; 64];
+        let mut low_buckets = [0usize; 256];
+        let mut high_buckets = [0usize; 256];
+
+        for i in 0..N {
+            let url = format!(
+                "https://shop.example.org/category/{}/item/{:08}?page={}&sort=asc",
+                i % 97,
+                i,
+                i % 13
+            );
+            let h = hash_bytes_fast(url.as_bytes(), seed);
+            assert!(
+                seen.insert(h),
+                "unexpected hash collision for URL index {i}: {url}"
+            );
+            for (bit, count) in bit_counts.iter_mut().enumerate() {
+                if (h >> bit) & 1 == 1 {
+                    *count += 1;
+                }
+            }
+            low_buckets[(h & 0xFF) as usize] += 1;
+            high_buckets[(h >> 56) as usize] += 1;
+        }
+
+        // Every bit should be ~50% ones (within [45%, 55%] for N=10,000, > 10 sigma safe).
+        for (bit, &count) in bit_counts.iter().enumerate() {
+            assert!(
+                (4_500..=5_500).contains(&count),
+                "bit {bit} skewed: {count}/{N}"
+            );
+        }
+
+        // Both low-8 and high-8 radix buckets should have no empty or severely overloaded buckets
+        // (expected mean = 10_000 / 256 ≈ 39.06).
+        for (b, (&lo, &hi)) in low_buckets.iter().zip(high_buckets.iter()).enumerate() {
+            assert!((10..=85).contains(&lo), "low-byte bucket {b} skewed: {lo}");
+            assert!((10..=85).contains(&hi), "high-byte bucket {b} skewed: {hi}");
+        }
     }
 }
