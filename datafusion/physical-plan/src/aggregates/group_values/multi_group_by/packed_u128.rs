@@ -28,9 +28,440 @@ use datafusion_common::hash_utils::RandomState;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
-use hashbrown::hash_table::{Entry as HashEntry, HashTable};
 
 use crate::aggregates::group_values::GroupValues;
+
+/// Lookahead distance (in rows) for AMAC software-pipelined prefetching of
+/// hash-table `ctrl`/`slots` during batch probing.
+const PREFETCH_DISTANCE: usize = 16;
+
+/// Issues a non-blocking read prefetch hint for `ptr` into L1 cache.
+#[inline]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// Number of control bytes probed in parallel per SwissTable group step.
+const GROUP_WIDTH: usize = 16;
+
+/// Portable 16-byte SWAR exact byte match on two `u64` words (zero carries
+/// across byte lanes; bit `i` of the returned `u16` is 1 iff byte `i == byte`).
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline]
+fn swar_match_byte_16(lo: u64, hi: u64, byte: u8) -> u16 {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const PACK_MUL: u64 = 0x0102_0408_1020_4080;
+
+    let splat = LO_BITS.wrapping_mul(byte as u64);
+
+    let x_lo = lo ^ splat;
+    let eq_lo = !(((x_lo & HI_MASK).wrapping_add(HI_MASK)) | x_lo | HI_MASK);
+    let m_lo = ((eq_lo >> 7).wrapping_mul(PACK_MUL) >> 56) as u8;
+
+    let x_hi = hi ^ splat;
+    let eq_hi = !(((x_hi & HI_MASK).wrapping_add(HI_MASK)) | x_hi | HI_MASK);
+    let m_hi = ((eq_hi >> 7).wrapping_mul(PACK_MUL) >> 56) as u8;
+
+    (m_lo as u16) | ((m_hi as u16) << 8)
+}
+
+/// 16-byte SwissTable control group loaded from `ctrl[pos..pos + 16]`.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct CtrlGroup(std::arch::x86_64::__m128i);
+
+#[cfg(target_arch = "x86_64")]
+impl CtrlGroup {
+    /// # Safety
+    /// `ptr` must be valid for reading [`GROUP_WIDTH`] (16) contiguous bytes.
+    #[inline]
+    unsafe fn load(ptr: *const u8) -> Self {
+        // SAFETY: SSE2 is baseline on all x86_64 targets; caller guarantees 16 readable bytes.
+        Self(unsafe { std::arch::x86_64::_mm_loadu_si128(ptr.cast()) })
+    }
+
+    #[inline]
+    fn match_byte(self, byte: u8) -> u16 {
+        // SAFETY: SSE2 is baseline on all x86_64 targets.
+        unsafe {
+            let cmp = std::arch::x86_64::_mm_cmpeq_epi8(
+                self.0,
+                std::arch::x86_64::_mm_set1_epi8(byte as i8),
+            );
+            std::arch::x86_64::_mm_movemask_epi8(cmp) as u16
+        }
+    }
+
+    #[inline]
+    fn match_empty(self) -> u16 {
+        self.match_byte(0)
+    }
+}
+
+/// 16-byte SwissTable control group loaded from `ctrl[pos..pos + 16]`.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+struct CtrlGroup(u64, u64);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl CtrlGroup {
+    /// # Safety
+    /// `ptr` must be valid for reading [`GROUP_WIDTH`] (16) contiguous bytes.
+    #[inline]
+    unsafe fn load(ptr: *const u8) -> Self {
+        // SAFETY: caller guarantees 16 readable bytes at `ptr`.
+        let bytes: [u8; GROUP_WIDTH] =
+            unsafe { ptr.cast::<[u8; GROUP_WIDTH]>().read_unaligned() };
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+            bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+            bytes[15],
+        ]);
+        Self(lo, hi)
+    }
+
+    #[inline]
+    fn match_byte(self, byte: u8) -> u16 {
+        swar_match_byte_16(self.0, self.1, byte)
+    }
+
+    #[inline]
+    fn match_empty(self) -> u16 {
+        self.match_byte(0)
+    }
+}
+
+/// Computes a non-zero 7-bit H2 tag from the top 7 bits of `hash`.
+#[inline]
+const fn h2_tag(hash: u64) -> u8 {
+    ((hash >> 57) as u8) | 0x80
+}
+
+/// 16-byte group-probed SwissTable storing `(hash, group_idx)` pairs with a
+/// mirrored 1-byte H2 tag directory (`ctrl`) at `<= 75%` load factor and dense
+/// `slots` array, supporting 16-slot AMAC software-pipelined prefetching of
+/// both `ctrl[idx]` and `slots[idx]`.
+struct FlatPackedMap {
+    ctrl: Vec<u8>,
+    slots: Vec<(u64, usize)>,
+    len: usize,
+    mask: usize,
+    growth_limit: usize,
+}
+
+impl FlatPackedMap {
+    fn new() -> Self {
+        Self {
+            ctrl: Vec::new(),
+            slots: Vec::new(),
+            len: 0,
+            mask: 0,
+            growth_limit: 0,
+        }
+    }
+
+    fn with_capacity(min_entries: usize) -> Self {
+        if min_entries == 0 {
+            return Self::new();
+        }
+        let needed = min_entries.saturating_mul(4).div_ceil(3).max(GROUP_WIDTH);
+        let cap = needed.next_power_of_two();
+        Self {
+            ctrl: vec![0u8; cap + GROUP_WIDTH],
+            slots: vec![(0, 0); cap],
+            len: 0,
+            mask: cap - 1,
+            growth_limit: cap - (cap >> 2),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.growth_limit
+    }
+
+    #[inline]
+    fn allocation_size(&self) -> usize {
+        self.ctrl.allocated_size() + self.slots.allocated_size()
+    }
+
+    /// Writes `tag` into `ctrl[idx]` and its mirrored sentinel byte when
+    /// `idx < GROUP_WIDTH`.
+    #[inline]
+    fn set_ctrl(&mut self, idx: usize, tag: u8) {
+        let mirror = (idx.wrapping_sub(GROUP_WIDTH) & self.mask) + GROUP_WIDTH;
+        debug_assert!(idx < self.slots.len());
+        debug_assert!(mirror < self.ctrl.len());
+        // SAFETY: `idx < cap` and `mirror < cap + GROUP_WIDTH == self.ctrl.len()`.
+        unsafe {
+            *self.ctrl.get_unchecked_mut(idx) = tag;
+            *self.ctrl.get_unchecked_mut(mirror) = tag;
+        }
+    }
+
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        if !self.slots.is_empty() {
+            let idx = (hash as usize) & self.mask;
+            // SAFETY: `idx <= self.mask < self.slots.len() < self.ctrl.len()`.
+            unsafe {
+                prefetch_read(self.ctrl.as_ptr().add(idx));
+                prefetch_read(self.slots.as_ptr().add(idx));
+            }
+        }
+    }
+
+    fn reserve(&mut self, min_entries: usize) {
+        if self.growth_limit >= min_entries {
+            return;
+        }
+        let needed = min_entries.saturating_mul(4).div_ceil(3).max(GROUP_WIDTH);
+        let new_cap = needed.next_power_of_two();
+        self.rehash_to(new_cap);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if !self.ctrl.is_empty() {
+            self.ctrl.fill(0);
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    fn find(&self, hash: u64, key: u128, keys: &[u128]) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let tag = h2_tag(hash);
+        let mask = self.mask;
+        let mut pos = (hash as usize) & mask;
+        let mut stride = 0usize;
+        loop {
+            // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+            let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+            let mut matches = group.match_byte(tag);
+            while matches != 0 {
+                let bit = matches.trailing_zeros() as usize;
+                matches &= matches - 1;
+                let idx = (pos + bit) & mask;
+                // SAFETY: `idx <= mask < self.slots.len()`.
+                let &(h, g) = unsafe { self.slots.get_unchecked(idx) };
+                // SAFETY: every `g` stored in `slots` is a valid index in `keys`.
+                if h == hash && unsafe { *keys.get_unchecked(g) } == key {
+                    return Some(g);
+                }
+            }
+            if group.match_empty() != 0 {
+                return None;
+            }
+            stride += GROUP_WIDTH;
+            pos = (pos + stride) & mask;
+        }
+    }
+
+    /// Looks up `(hash, key)` or inserts a new group into `keys` and this map
+    /// in a single 16-byte group probe.
+    #[inline]
+    fn get_or_insert(&mut self, hash: u64, key: u128, keys: &mut Vec<u128>) -> usize {
+        if self.len < self.growth_limit {
+            let tag = h2_tag(hash);
+            let mask = self.mask;
+            let mut pos = (hash as usize) & mask;
+            let mut stride = 0usize;
+            loop {
+                // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+                let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+                let mut matches = group.match_byte(tag);
+                while matches != 0 {
+                    let bit = matches.trailing_zeros() as usize;
+                    matches &= matches - 1;
+                    let idx = (pos + bit) & mask;
+                    // SAFETY: `idx <= mask < self.slots.len()`.
+                    let &(h, g) = unsafe { self.slots.get_unchecked(idx) };
+                    // SAFETY: every `g` stored in `slots` is a valid index in `keys`.
+                    if h == hash && unsafe { *keys.get_unchecked(g) } == key {
+                        return g;
+                    }
+                }
+                let empty = group.match_empty();
+                if empty != 0 {
+                    let idx = (pos + empty.trailing_zeros() as usize) & mask;
+                    let g = keys.len();
+                    keys.push(key);
+                    self.set_ctrl(idx, tag);
+                    // SAFETY: `idx <= mask < self.slots.len()`.
+                    unsafe {
+                        *self.slots.get_unchecked_mut(idx) = (hash, g);
+                    }
+                    self.len += 1;
+                    return g;
+                }
+                stride += GROUP_WIDTH;
+                pos = (pos + stride) & mask;
+            }
+        }
+
+        if let Some(g) = self.find(hash, key, keys) {
+            return g;
+        }
+        let old_cap = self.slots.len();
+        let new_cap = if old_cap == 0 {
+            GROUP_WIDTH
+        } else {
+            old_cap
+                .checked_mul(2)
+                .expect("FlatPackedMap capacity overflow")
+        };
+        self.rehash_to(new_cap);
+        let g = keys.len();
+        keys.push(key);
+        self.insert_unique_unchecked(hash, g);
+        g
+    }
+
+    #[inline]
+    fn insert_unique_unchecked(&mut self, hash: u64, g: usize) {
+        let tag = h2_tag(hash);
+        let mask = self.mask;
+        let mut pos = (hash as usize) & mask;
+        let mut stride = 0usize;
+        loop {
+            // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+            let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+            let empty = group.match_empty();
+            if empty != 0 {
+                let idx = (pos + empty.trailing_zeros() as usize) & mask;
+                self.set_ctrl(idx, tag);
+                // SAFETY: `idx <= mask < self.slots.len()`.
+                unsafe {
+                    *self.slots.get_unchecked_mut(idx) = (hash, g);
+                }
+                self.len += 1;
+                return;
+            }
+            stride += GROUP_WIDTH;
+            pos = (pos + stride) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rehash_to(&mut self, new_cap: usize) {
+        let old_cap = self.slots.len();
+        let mut new_ctrl = vec![0u8; new_cap + GROUP_WIDTH];
+        let mut new_slots = vec![(0u64, 0usize); new_cap];
+        let new_mask = new_cap - 1;
+
+        for i in 0..old_cap {
+            if self.ctrl[i] != 0 {
+                let (h, g) = self.slots[i];
+                let tag = h2_tag(h);
+                let mut pos = (h as usize) & new_mask;
+                let mut stride = 0usize;
+                loop {
+                    // SAFETY: `pos <= new_mask < new_cap` and `new_ctrl.len() == new_cap + GROUP_WIDTH`.
+                    let group = unsafe { CtrlGroup::load(new_ctrl.as_ptr().add(pos)) };
+                    let empty = group.match_empty();
+                    if empty != 0 {
+                        let idx = (pos + empty.trailing_zeros() as usize) & new_mask;
+                        let mirror =
+                            (idx.wrapping_sub(GROUP_WIDTH) & new_mask) + GROUP_WIDTH;
+                        new_ctrl[idx] = tag;
+                        new_ctrl[mirror] = tag;
+                        new_slots[idx] = (h, g);
+                        break;
+                    }
+                    stride += GROUP_WIDTH;
+                    pos = (pos + stride) & new_mask;
+                }
+            }
+        }
+
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.growth_limit = new_cap - (new_cap >> 2);
+    }
+
+    /// Removes all entries with `group_idx < n` and shifts surviving group
+    /// indices down by `n`, rebuilding the open-addressed table cleanly.
+    fn retain_shifted(&mut self, n: usize) {
+        let remaining = self.len.saturating_sub(n);
+        if remaining == 0 {
+            self.clear();
+            return;
+        }
+        let needed = remaining.saturating_mul(4).div_ceil(3).max(GROUP_WIDTH);
+        let new_cap = needed.next_power_of_two();
+        let mut new_ctrl = vec![0u8; new_cap + GROUP_WIDTH];
+        let mut new_slots = vec![(0u64, 0usize); new_cap];
+        let new_mask = new_cap - 1;
+        let mut new_len = 0usize;
+
+        for i in 0..self.slots.len() {
+            if self.ctrl[i] != 0 {
+                let (h, g) = self.slots[i];
+                if let Some(new_g) = g.checked_sub(n) {
+                    let tag = h2_tag(h);
+                    let mut pos = (h as usize) & new_mask;
+                    let mut stride = 0usize;
+                    loop {
+                        // SAFETY: `pos <= new_mask < new_cap` and `new_ctrl.len() == new_cap + GROUP_WIDTH`.
+                        let group =
+                            unsafe { CtrlGroup::load(new_ctrl.as_ptr().add(pos)) };
+                        let empty = group.match_empty();
+                        if empty != 0 {
+                            let idx = (pos + empty.trailing_zeros() as usize) & new_mask;
+                            let mirror =
+                                (idx.wrapping_sub(GROUP_WIDTH) & new_mask) + GROUP_WIDTH;
+                            new_ctrl[idx] = tag;
+                            new_ctrl[mirror] = tag;
+                            new_slots[idx] = (h, new_g);
+                            new_len += 1;
+                            break;
+                        }
+                        stride += GROUP_WIDTH;
+                        pos = (pos + stride) & new_mask;
+                    }
+                }
+            }
+        }
+
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
+        self.len = new_len;
+        self.mask = new_mask;
+        self.growth_limit = new_cap - (new_cap >> 2);
+    }
+
+    fn shrink_to_fit(&mut self) {
+        if self.len == 0 {
+            *self = Self::new();
+            return;
+        }
+        let needed = self.len.saturating_mul(4).div_ceil(3).max(GROUP_WIDTH);
+        let target_cap = needed.next_power_of_two();
+        if target_cap < self.slots.len() {
+            self.rehash_to(target_cap);
+        }
+    }
+}
 
 /// Maximum number of columns packed into a single `u128` key (matches the 8
 /// bits available in the reserved high null-bitmask byte).
@@ -217,10 +648,12 @@ pub struct GroupValuesPackedU128 {
     has_null_byte: bool,
     /// Dense group-id-indexed packed `u128` keys.
     keys: Vec<u128>,
-    /// Hash table storing `(hash, group_idx)` pairs.
-    map: HashTable<(u64, usize)>,
+    /// Flat tag-indexed hash table storing `(hash, group_idx)` pairs.
+    map: FlatPackedMap,
     /// Reusable per-batch scratch buffer of packed `u128` keys.
     packed_keys_buf: Vec<u128>,
+    /// Reusable per-batch scratch buffer of 64-bit hashes for AMAC prefetching.
+    hashes_buf: Vec<u64>,
     /// Per-instance hash state for internal hashing.
     random_state: RandomState,
     /// True when the currently populated entries were inserted via
@@ -281,8 +714,9 @@ impl GroupValuesPackedU128 {
             cols,
             has_null_byte: byte_offset <= 15,
             keys: Vec::new(),
-            map: HashTable::new(),
+            map: FlatPackedMap::new(),
             packed_keys_buf: Vec::new(),
+            hashes_buf: Vec::new(),
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
             using_external_hashes: false,
         }
@@ -509,7 +943,7 @@ impl GroupValuesPackedU128 {
         if self.map.is_empty() && num_rows > 0 {
             let initial = num_rows.min(4096);
             if self.map.capacity() < initial {
-                self.map.reserve(initial, |&(h, _)| h);
+                self.map.reserve(initial);
             }
             if self.keys.capacity() < initial {
                 let _ = self.keys.try_reserve(initial);
@@ -538,27 +972,24 @@ impl GroupValues for GroupValuesPackedU128 {
         self.maybe_reserve_initial(num_rows);
 
         let random_state = &self.random_state;
+        self.hashes_buf.clear();
+        self.hashes_buf.try_reserve(num_rows).map_err(|e| {
+            datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        })?;
+        for &key in &self.packed_keys_buf {
+            self.hashes_buf.push(hash_packed_u128(key, random_state));
+        }
+
         let keys = &mut self.keys;
         let map = &mut self.map;
+        let packed_keys = &self.packed_keys_buf;
+        let hashes = &self.hashes_buf;
 
-        for &key in &self.packed_keys_buf {
-            let hash = hash_packed_u128(key, random_state);
-            let group_idx = match map.entry(
-                hash,
-                |&(h, g)| {
-                    // SAFETY: every `g` stored in `map` is a valid index in `keys`.
-                    h == hash && unsafe { *keys.get_unchecked(g) } == key
-                },
-                |&(h, _)| h,
-            ) {
-                HashEntry::Occupied(occ) => occ.get().1,
-                HashEntry::Vacant(vac) => {
-                    let g = keys.len();
-                    keys.push(key);
-                    vac.insert((hash, g));
-                    g
-                }
-            };
+        for i in 0..num_rows {
+            if let Some(&next_hash) = hashes.get(i + PREFETCH_DISTANCE) {
+                map.prefetch(next_hash);
+            }
+            let group_idx = map.get_or_insert(hashes[i], packed_keys[i], keys);
             groups.push(group_idx);
         }
 
@@ -591,24 +1022,13 @@ impl GroupValues for GroupValuesPackedU128 {
 
         let keys = &mut self.keys;
         let map = &mut self.map;
+        let packed_keys = &self.packed_keys_buf;
 
-        for (&key, &hash) in self.packed_keys_buf.iter().zip(hashes.iter()) {
-            let group_idx = match map.entry(
-                hash,
-                |&(h, g)| {
-                    // SAFETY: every `g` stored in `map` is a valid index in `keys`.
-                    h == hash && unsafe { *keys.get_unchecked(g) } == key
-                },
-                |&(h, _)| h,
-            ) {
-                HashEntry::Occupied(occ) => occ.get().1,
-                HashEntry::Vacant(vac) => {
-                    let g = keys.len();
-                    keys.push(key);
-                    vac.insert((hash, g));
-                    g
-                }
-            };
+        for i in 0..num_rows {
+            if let Some(&next_hash) = hashes.get(i + PREFETCH_DISTANCE) {
+                map.prefetch(next_hash);
+            }
+            let group_idx = map.get_or_insert(hashes[i], packed_keys[i], keys);
             groups.push(group_idx);
         }
 
@@ -643,7 +1063,7 @@ impl GroupValues for GroupValuesPackedU128 {
         if self.map.is_empty() && max_groups > 0 {
             let initial = num_rows.min(max_groups).min(4096);
             if self.map.capacity() < initial {
-                self.map.reserve(initial, |&(h, _)| h);
+                self.map.reserve(initial);
             }
             if self.keys.capacity() < initial {
                 let _ = self.keys.try_reserve(initial);
@@ -651,40 +1071,36 @@ impl GroupValues for GroupValuesPackedU128 {
         }
 
         let random_state = &self.random_state;
+        self.hashes_buf.clear();
+        self.hashes_buf.try_reserve(num_rows).map_err(|e| {
+            datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        })?;
+        for &key in &self.packed_keys_buf {
+            self.hashes_buf.push(hash_packed_u128(key, random_state));
+        }
+
         let keys = &mut self.keys;
         let map = &mut self.map;
+        let packed_keys = &self.packed_keys_buf;
+        let hashes = &self.hashes_buf;
         let mut has_skipped = false;
 
-        for &key in &self.packed_keys_buf {
-            let hash = hash_packed_u128(key, random_state);
+        for i in 0..num_rows {
+            if let Some(&next_hash) = hashes.get(i + PREFETCH_DISTANCE) {
+                map.prefetch(next_hash);
+            }
+            let key = packed_keys[i];
+            let hash = hashes[i];
             let group_idx = if keys.len() >= max_groups {
-                match map.find(hash, |&(h, g)| {
-                    // SAFETY: every `g` stored in `map` is a valid index in `keys`.
-                    h == hash && unsafe { *keys.get_unchecked(g) } == key
-                }) {
-                    Some(&(_, g)) => g,
+                match map.find(hash, key, keys) {
+                    Some(g) => g,
                     None => {
                         has_skipped = true;
                         usize::MAX
                     }
                 }
             } else {
-                match map.entry(
-                    hash,
-                    |&(h, g)| {
-                        // SAFETY: every `g` stored in `map` is a valid index in `keys`.
-                        h == hash && unsafe { *keys.get_unchecked(g) } == key
-                    },
-                    |&(h, _)| h,
-                ) {
-                    HashEntry::Occupied(occ) => occ.get().1,
-                    HashEntry::Vacant(vac) => {
-                        let g = keys.len();
-                        keys.push(key);
-                        vac.insert((hash, g));
-                        g
-                    }
-                }
+                map.get_or_insert(hash, key, keys)
             };
             groups.push(group_idx);
         }
@@ -697,6 +1113,7 @@ impl GroupValues for GroupValuesPackedU128 {
             + self.cols.allocated_size()
             + self.keys.allocated_size()
             + self.packed_keys_buf.allocated_size()
+            + self.hashes_buf.allocated_size()
             + self.map.allocation_size()
     }
 
@@ -727,14 +1144,7 @@ impl GroupValues for GroupValuesPackedU128 {
             EmitTo::First(n) => {
                 let arrays = self.unpack_keys(&self.keys[..n])?;
                 self.keys.drain(..n);
-                self.map
-                    .retain(|&mut (_, ref mut g)| match g.checked_sub(n) {
-                        Some(new_g) => {
-                            *g = new_g;
-                            true
-                        }
-                        None => false,
-                    });
+                self.map.retain_shifted(n);
                 Ok(arrays)
             }
         }
@@ -753,16 +1163,24 @@ impl GroupValues for GroupValuesPackedU128 {
         self.unpack_keys(&selected)
     }
 
+    fn emit_indices(&mut self, indices: &[usize]) -> Result<Vec<ArrayRef>> {
+        let selection = GroupSelection::try_from_indices(indices, self.keys.len())?;
+        let arrays = self.values_preserving(selection)?;
+        // Keep `keys` and `map` allocations warm for reuse across radix sub-buckets.
+        self.keys.clear();
+        self.map.clear();
+        self.using_external_hashes = false;
+        Ok(arrays)
+    }
+
     fn clear_shrink(&mut self, num_rows: usize) {
         self.keys.clear();
         self.keys.shrink_to(num_rows);
         self.packed_keys_buf.clear();
         self.packed_keys_buf.shrink_to_fit();
-        let mut fresh = HashTable::new();
-        if num_rows > 0 {
-            fresh.reserve(num_rows, |&(h, _)| h);
-        }
-        self.map = fresh;
+        self.hashes_buf.clear();
+        self.hashes_buf.shrink_to_fit();
+        self.map = FlatPackedMap::with_capacity(num_rows);
         self.using_external_hashes = false;
     }
 
@@ -770,7 +1188,9 @@ impl GroupValues for GroupValuesPackedU128 {
         self.keys.shrink_to_fit();
         self.packed_keys_buf.clear();
         self.packed_keys_buf.shrink_to_fit();
-        self.map.shrink_to_fit(|&(h, _)| h);
+        self.hashes_buf.clear();
+        self.hashes_buf.shrink_to_fit();
+        self.map.shrink_to_fit();
     }
 }
 
@@ -1236,5 +1656,93 @@ mod tests {
         gv.emit(EmitTo::All).unwrap();
         gv.intern(&cols, &mut groups).unwrap();
         assert!(gv.intern_with_hashes(&cols, &hashes, &mut groups).is_err());
+    }
+
+    #[test]
+    fn packed_u128_amac_collisions_resize_and_emit_indices_reuse() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let mut gv = GroupValuesPackedU128::new(&schema);
+        let n = 100usize;
+        let col_a: ArrayRef = Arc::new(Int64Array::from_iter_values(0..n as i64));
+        let col_b: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
+        // Force identical hashes across all 100 entries to test collision probing & resize.
+        let hashes = vec![0xABCD_1234_5678_9ABCu64; n];
+        let mut groups = Vec::new();
+        gv.intern_with_hashes(
+            &[Arc::clone(&col_a), Arc::clone(&col_b)],
+            &hashes,
+            &mut groups,
+        )
+        .unwrap();
+        assert_eq!(groups, (0..n).collect::<Vec<_>>());
+        assert_eq!(gv.len(), n);
+        assert!(gv.size() > 0);
+
+        // emit_indices emits only the selected rows and resets for reuse.
+        let emitted = gv.emit_indices(&[99, 0, 42]).unwrap();
+        assert!(gv.is_empty());
+        assert_eq!(
+            emitted[0].as_primitive::<Int64Type>().values().as_ref(),
+            &[99, 0, 42]
+        );
+        assert_eq!(
+            emitted[1].as_primitive::<Int32Type>().values().as_ref(),
+            &[99, 0, 42]
+        );
+
+        // Reuse the warm table with ordinary intern.
+        let small_a: ArrayRef = Arc::new(Int64Array::from(vec![7, 8, 7]));
+        let small_b: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1]));
+        gv.intern(&[small_a, small_b], &mut groups).unwrap();
+        assert_eq!(groups, vec![0, 1, 0]);
+        assert_eq!(gv.len(), 2);
+    }
+
+    #[test]
+    fn flat_packed_map_swisstable_group_probe_and_mirror() {
+        let buf: [u8; 16] = [
+            0x00, 0x01, 0x00, 0x80, 0x81, 0xFF, 0x00, 0x01, 0x80, 0x00, 0x01, 0xFF, 0x00,
+            0x80, 0x01, 0x00,
+        ];
+        let group = unsafe { CtrlGroup::load(buf.as_ptr()) };
+        let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        for needle in [0x00u8, 0x01, 0x80, 0x81, 0xFF] {
+            let mut expected = 0u16;
+            for (i, &b) in buf.iter().enumerate() {
+                if b == needle {
+                    expected |= 1u16 << i;
+                }
+            }
+            assert_eq!(group.match_byte(needle), expected);
+            assert_eq!(swar_match_byte_16(lo, hi, needle), expected);
+        }
+
+        let mut map = FlatPackedMap::with_capacity(12);
+        assert_eq!(map.slots.len(), 16);
+        assert_eq!(map.ctrl.len(), 16 + GROUP_WIDTH);
+        assert_eq!(map.capacity(), 12);
+
+        let mut keys = Vec::new();
+        let base_hash = (0xCDu64 << 57) | 0x0F;
+        for k in 0..12u128 {
+            assert_eq!(map.get_or_insert(base_hash, k, &mut keys), k as usize);
+        }
+        assert_eq!(&map.ctrl[0..GROUP_WIDTH], &map.ctrl[16..16 + GROUP_WIDTH]);
+        for k in 0..12u128 {
+            assert_eq!(map.find(base_hash, k, &keys), Some(k as usize));
+        }
+
+        // retain_shifted keeps mirror invariant intact.
+        map.retain_shifted(4);
+        keys.drain(..4);
+        let cap = map.slots.len();
+        assert_eq!(&map.ctrl[0..GROUP_WIDTH], &map.ctrl[cap..cap + GROUP_WIDTH]);
+        for k in 4..12u128 {
+            assert_eq!(map.find(base_hash, k, &keys), Some((k - 4) as usize));
+        }
     }
 }

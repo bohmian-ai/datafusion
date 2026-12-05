@@ -876,6 +876,27 @@ enum AggregateKind {
     },
 }
 
+/// Fused Top-K emission specification for `Final` / `Single` hash aggregation.
+///
+/// When a single-key `SortExec(fetch: Some(k))` directly (or through
+/// column-forwarding projections / coalescing operators) consumes a `Final` or
+/// `Single` [`AggregateExec`] ordered by a primitive numeric aggregate column,
+/// the aggregate can evaluate only that aggregate column, select at most `limit`
+/// winning group indices per partition (or per radix sub-bucket), and
+/// materialize only those `<= limit` group keys and remaining aggregate outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregateTopK {
+    /// Index of the aggregate output column (in `aggr_expr`, i.e.,
+    /// `0..aggr_expr.len()`) being ordered on.
+    pub aggr_idx: usize,
+    /// `true` for `DESC`, `false` for `ASC`.
+    pub descending: bool,
+    /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`.
+    pub nulls_first: bool,
+    /// Maximum number of groups to emit per partition / radix sub-bucket.
+    pub limit: usize,
+}
+
 /// Hash aggregate execution plan
 #[derive(Debug, Clone)]
 pub struct AggregateExec {
@@ -915,6 +936,9 @@ pub struct AggregateExec {
     /// when `FinalPartitioned` sits directly above `RepartitionExec(Hash)` over
     /// `AggregateExec(Partial)`.
     two_level_hub: Arc<Mutex<Option<Arc<TwoLevelMergeHub>>>>,
+    /// Optional fused Top-K emission bound pushed down from an ancestor
+    /// single-column `SortExec(fetch: Some(k))`.
+    top_k_limit: Option<AggregateTopK>,
 }
 
 impl AggregateExec {
@@ -1102,6 +1126,7 @@ impl AggregateExec {
             cache: Arc::new(cache),
             dynamic_filter: None,
             two_level_hub: Arc::new(Mutex::new(None)),
+            top_k_limit: None,
         };
 
         exec.init_dynamic_filter();
@@ -1112,6 +1137,25 @@ impl AggregateExec {
     /// Aggregation mode (full, partial)
     pub fn mode(&self) -> &AggregateMode {
         &self.mode
+    }
+
+    /// Returns the optional fused Top-K emission specification for this
+    /// aggregate.
+    pub fn top_k_limit(&self) -> Option<AggregateTopK> {
+        self.top_k_limit
+    }
+
+    /// Returns a copy of this [`AggregateExec`] with `top_k_limit` set.
+    pub fn with_top_k_limit(mut self, top_k_limit: Option<AggregateTopK>) -> Self {
+        self.top_k_limit = top_k_limit;
+        self
+    }
+
+    /// Returns `true` when this aggregate uses general hash/clustered
+    /// aggregation (i.e. not specialized `TopKMinMax`, `TopKDistinct`,
+    /// `DistinctLimit`, or `LimitedGroups`).
+    pub fn is_general_aggregation(&self) -> bool {
+        matches!(self.kind, AggregateKind::General { .. })
     }
 
     /// Set a legacy limit hint. Unsupported requests leave ordinary aggregation.
@@ -2270,6 +2314,7 @@ impl ExecutionPlan for AggregateExec {
                     me = optimized.data;
                 }
                 me.dynamic_filter.clone_from(&self.dynamic_filter);
+                me.top_k_limit = self.top_k_limit;
                 Ok(Arc::new(me))
             }
         }
@@ -2514,6 +2559,8 @@ impl ExecutionPlan for AggregateExec {
             dynamic_filter,
             // Runtime local execution state, rebuilt empty on decode.
             two_level_hub: _,
+            // Transient physical optimizer hint, rebuilt by physical optimization on decode.
+            top_k_limit: _,
         } = self;
 
         let group_by = self.group_by();

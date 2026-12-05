@@ -567,14 +567,28 @@ where
                 unreachable!("fallback_to_hash sets PrimitiveGroupMap::Hash");
             };
             if arr.null_count() == 0 {
-                for &key in &arr.values()[start_idx..] {
-                    let g = Self::intern_hash_key(
+                if let Some((&first, rest)) = arr.values()[start_idx..].split_first() {
+                    let mut prev_key = first.normalize_key();
+                    let mut prev_group = Self::intern_hash_key(
                         map,
                         &mut self.values,
                         &self.random_state,
-                        key,
+                        prev_key,
                     );
-                    groups.push(g);
+                    groups.push(prev_group);
+                    for &key in rest {
+                        let norm = key.normalize_key();
+                        if !norm.is_eq(prev_key) {
+                            prev_key = norm;
+                            prev_group = Self::intern_hash_key(
+                                map,
+                                &mut self.values,
+                                &self.random_state,
+                                norm,
+                            );
+                        }
+                        groups.push(prev_group);
+                    }
                 }
             } else {
                 for v in arr.iter().skip(start_idx) {
@@ -605,10 +619,28 @@ where
             unreachable!("intern_hash_internal requires PrimitiveGroupMap::Hash");
         };
         if arr.null_count() == 0 {
-            for &key in arr.values().iter() {
-                let group_id =
-                    Self::intern_hash_key(map, &mut self.values, &self.random_state, key);
-                groups.push(group_id);
+            if let Some((&first, rest)) = arr.values().split_first() {
+                let mut prev_key = first.normalize_key();
+                let mut prev_group = Self::intern_hash_key(
+                    map,
+                    &mut self.values,
+                    &self.random_state,
+                    prev_key,
+                );
+                groups.push(prev_group);
+                for &key in rest {
+                    let norm = key.normalize_key();
+                    if !norm.is_eq(prev_key) {
+                        prev_key = norm;
+                        prev_group = Self::intern_hash_key(
+                            map,
+                            &mut self.values,
+                            &self.random_state,
+                            norm,
+                        );
+                    }
+                    groups.push(prev_group);
+                }
             }
         } else {
             for v in arr {
@@ -712,10 +744,28 @@ where
             unreachable!("Direct mode handled above");
         };
         if arr.null_count() == 0 {
-            for (&key, &hash) in arr.values().iter().zip(hashes.iter()) {
-                let group_id =
-                    Self::intern_hash_key_with_hash(map, &mut self.values, key, hash);
-                groups.push(group_id);
+            if let Some((&first, rest)) = arr.values().split_first() {
+                let mut prev_key = first.normalize_key();
+                let mut prev_group = Self::intern_hash_key_with_hash(
+                    map,
+                    &mut self.values,
+                    prev_key,
+                    hashes[0],
+                );
+                groups.push(prev_group);
+                for (&key, &hash) in rest.iter().zip(&hashes[1..]) {
+                    let norm = key.normalize_key();
+                    if !norm.is_eq(prev_key) {
+                        prev_key = norm;
+                        prev_group = Self::intern_hash_key_with_hash(
+                            map,
+                            &mut self.values,
+                            norm,
+                            hash,
+                        );
+                    }
+                    groups.push(prev_group);
+                }
             }
         } else {
             for (v, &hash) in arr.iter().zip(hashes.iter()) {
@@ -1128,6 +1178,40 @@ where
 
     fn supports_values_preserving(&self) -> bool {
         true
+    }
+
+    fn emit_indices(&mut self, indices: &[usize]) -> Result<Vec<ArrayRef>> {
+        let selection = GroupSelection::try_from_indices(indices, self.values.len())?;
+        let cols = self.values_preserving(selection)?;
+        match &mut self.map {
+            PrimitiveGroupMap::Direct { base, slots } => {
+                if let Some(b) = *base {
+                    if self.values.len() * 4 < slots.len() {
+                        for (g, &val) in self.values.iter().enumerate() {
+                            if self.null_group == Some(g) {
+                                continue;
+                            }
+                            let idx =
+                                (val.as_direct_index_key().expect("Direct mode key") - b)
+                                    as usize;
+                            slots[idx] = DIRECT_INDEX_EMPTY;
+                        }
+                    } else {
+                        slots.fill(DIRECT_INDEX_EMPTY);
+                    }
+                    if T::Native::FIXED_DIRECT_DOMAIN.is_none() {
+                        *base = None;
+                    }
+                }
+            }
+            PrimitiveGroupMap::Hash(map) => {
+                map.clear();
+            }
+        }
+        self.values.clear();
+        self.null_group = None;
+        self.hash_domain = PrimitiveHashDomain::Unset;
+        Ok(cols)
     }
 
     fn shrink_to_fit(&mut self) {
@@ -1600,6 +1684,135 @@ mod tests {
                 .intern_with_hashes(&[ordinary], &[1, 2], &mut groups)
                 .is_err()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_duplicate_fast_path_in_hash_mode_and_floats() -> Result<()> {
+        use arrow::array::Float64Array;
+        use arrow::datatypes::{Float64Type, Int64Type};
+
+        // 1. Wide-domain Int64 triggers Hash mode fallback; verify clustered runs,
+        // single-row batches, and alternating values.
+        let mut gv = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        let clustered: ArrayRef = Arc::new(Int64Array::from(vec![
+            0,
+            1_000_000_000,
+            1_000_000_000,
+            1_000_000_000,
+            2_000_000_000,
+            2_000_000_000,
+            1_000_000_000,
+            3_000_000_000,
+        ]));
+        let mut groups = Vec::new();
+        gv.intern(&[clustered], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 1, 1, 2, 2, 1, 3]);
+        assert_eq!(gv.len(), 4);
+
+        // Single-row batch
+        let single: ArrayRef = Arc::new(Int64Array::from(vec![2_000_000_000]));
+        gv.intern(&[single], &mut groups)?;
+        assert_eq!(groups, vec![2]);
+
+        // 2. Float64 consecutive duplicates with -0.0 / +0.0 / NaN normalization
+        let mut gv_f = GroupValuesPrimitive::<Float64Type>::new(DataType::Float64);
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![
+            -0.0,
+            0.0,
+            0.0,
+            f64::NAN,
+            f64::NAN,
+            1.5,
+            1.5,
+            -0.0,
+        ]));
+        gv_f.intern(&[floats], &mut groups)?;
+        assert_eq!(groups, vec![0, 0, 0, 1, 1, 2, 2, 0]);
+        assert_eq!(gv_f.len(), 3);
+
+        // 3. intern_with_hashes consecutive duplicates on Float64
+        let mut gv_fh = GroupValuesPrimitive::<Float64Type>::new(DataType::Float64);
+        let fh_arr: ArrayRef = Arc::new(Float64Array::from(vec![
+            10.0,
+            10.0,
+            10.0,
+            f64::NAN,
+            f64::NAN,
+            20.0,
+            10.0,
+        ]));
+        let hashes = vec![101, 101, 101, 202, 202, 303, 101];
+        gv_fh.intern_with_hashes(&[fh_arr], &hashes, &mut groups)?;
+        assert_eq!(groups, vec![0, 0, 0, 1, 1, 2, 0]);
+        assert_eq!(gv_fh.len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn emit_indices_preserves_capacity_and_supports_reinsertion_cycles() -> Result<()> {
+        // 1. Direct-indexed mode (dense Int64 keys + null)
+        let mut direct = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        let mut groups = Vec::new();
+        for cycle in 0..3_i64 {
+            let base = cycle * 100;
+            let input: ArrayRef = Arc::new(Int64Array::from(vec![
+                Some(base),
+                None,
+                Some(base + 1),
+                Some(base + 2),
+                Some(base),
+                None,
+            ]));
+            direct.intern(&[input], &mut groups)?;
+            assert_eq!(groups, vec![0, 1, 2, 3, 0, 1]);
+            let cap_before = direct.values.capacity();
+            let size_before = direct.size();
+
+            let emitted = direct.emit_indices(&[3, 1, 0])?;
+            assert!(direct.is_empty());
+            assert_eq!(direct.null_group, None);
+            assert!(direct.values.capacity() >= cap_before);
+            assert_eq!(direct.size(), size_before);
+
+            let out = emitted[0].as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(out.len(), 3);
+            assert_eq!(out.value(0), base + 2);
+            assert!(out.is_null(1));
+            assert_eq!(out.value(2), base);
+        }
+
+        // 2. Hash mode (sparse Int64 keys + null + alternating hash domains)
+        let mut hashed = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        for cycle in 0..3_i64 {
+            let k0 = cycle * 10 + 1;
+            let k1 = 2_000_000_000 + cycle * 10;
+            let k2 = -2_000_000_000 - cycle * 10;
+            let input: ArrayRef =
+                Arc::new(Int64Array::from(vec![Some(k0), Some(k1), None, Some(k2)]));
+            if cycle % 2 == 0 {
+                hashed.intern(&[input], &mut groups)?;
+            } else {
+                let hashes = vec![11u64, 22, 33, 44];
+                hashed.intern_with_hashes(&[input], &hashes, &mut groups)?;
+            }
+            assert_eq!(groups, vec![0, 1, 2, 3]);
+            let cap_before = hashed.values.capacity();
+            let size_before = hashed.size();
+
+            let emitted = hashed.emit_indices(&[2, 3, 1])?;
+            assert!(hashed.is_empty());
+            assert_eq!(hashed.null_group, None);
+            assert!(hashed.values.capacity() >= cap_before);
+            assert_eq!(hashed.size(), size_before);
+
+            let out = emitted[0].as_any().downcast_ref::<Int64Array>().unwrap();
+            assert!(out.is_null(0));
+            assert_eq!(out.value(1), k2);
+            assert_eq!(out.value(2), k1);
+        }
 
         Ok(())
     }

@@ -63,11 +63,37 @@ where
         debug_assert_eq!(values.len(), 1);
         self.counts.resize(total_num_groups, 0);
         let arr = values[0].as_primitive::<T>();
-        accumulate(group_indices, arr, opt_filter, |group_idx, value| {
-            if self.seen.insert((group_idx, value)) {
-                self.counts[group_idx] += 1;
+        if arr.null_count() == 0 && opt_filter.is_none() {
+            let vals = arr.values();
+            if let Some((&first_group, rest_groups)) = group_indices.split_first() {
+                let first_val = vals[0];
+                if self.seen.insert((first_group, first_val)) {
+                    self.counts[first_group] += 1;
+                }
+                let mut prev_group = first_group;
+                let mut prev_val = first_val;
+                for (&group_idx, &value) in rest_groups.iter().zip(&vals[1..]) {
+                    if group_idx != prev_group || value != prev_val {
+                        prev_group = group_idx;
+                        prev_val = value;
+                        if self.seen.insert((group_idx, value)) {
+                            self.counts[group_idx] += 1;
+                        }
+                    }
+                }
             }
-        });
+        } else {
+            let mut prev: Option<(usize, T::Native)> = None;
+            accumulate(group_indices, arr, opt_filter, |group_idx, value| {
+                let pair = (group_idx, value);
+                if prev != Some(pair) {
+                    prev = Some(pair);
+                    if self.seen.insert(pair) {
+                        self.counts[group_idx] += 1;
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
@@ -352,6 +378,35 @@ mod tests {
         assert_eq!(
             result.as_any().downcast_ref::<Int64Array>().unwrap(),
             &Int64Array::from(vec![0, 0])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_duplicate_fast_path_clustered_and_filtered() -> Result<()> {
+        let mut acc = PrimitiveDistinctCountGroupsAccumulator::<Int32Type>::new();
+        // No nulls, no filter: clustered (group, value) runs + alternating
+        let values: ArrayRef =
+            Arc::new(Int32Array::from(vec![10, 10, 10, 20, 20, 10, 10, 10, 30]));
+        let groups = vec![0, 0, 0, 0, 0, 1, 1, 0, 1];
+        acc.update_batch(&[values], &groups, None, 2)?;
+
+        // With nulls and filter
+        let values2: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(10),
+            Some(10),
+            None,
+            Some(40),
+            Some(40),
+        ]));
+        let filter = BooleanArray::from(vec![true, true, true, false, true]);
+        acc.update_batch(&[values2], &[0, 0, 0, 1, 1], Some(&filter), 2)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        // Group 0: {10, 20} -> 2; Group 1: {10, 30, 40} -> 3
+        assert_eq!(
+            result.as_any().downcast_ref::<Int64Array>().unwrap(),
+            &Int64Array::from(vec![2, 3])
         );
         Ok(())
     }

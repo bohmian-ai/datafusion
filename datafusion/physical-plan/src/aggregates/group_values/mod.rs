@@ -171,6 +171,38 @@ pub trait GroupValues: Send {
         false
     }
 
+    /// Emits only the group values at the specified `indices` (in the order
+    /// given by `indices`) and clears all stored groups from this
+    /// [`GroupValues`] instance.
+    ///
+    /// Every index in `indices` must be `< self.len()`. When
+    /// [`Self::supports_values_preserving`] is `true`, the default
+    /// implementation materializes only `indices.len()` rows in `O(indices.len())`
+    /// time via [`Self::values_preserving`] and then clears the table;
+    /// otherwise it falls back to [`Self::emit`]`(`[`EmitTo::All`]`)` followed
+    /// by `arrow::compute::take`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any index is out of bounds or Arrow materialization
+    /// fails.
+    fn emit_indices(&mut self, indices: &[usize]) -> Result<Vec<ArrayRef>> {
+        // Validate every index against `self.len()` before consuming table state.
+        let selection = GroupSelection::try_from_indices(indices, self.len())?;
+        if self.supports_values_preserving() {
+            let cols = self.values_preserving(selection)?;
+            self.clear_shrink(0);
+            return Ok(cols);
+        }
+        let all = self.emit(EmitTo::All)?;
+        let idx_arr = arrow::array::UInt64Array::from_iter_values(
+            indices.iter().map(|&i| i as u64),
+        );
+        all.into_iter()
+            .map(|col| Ok(arrow::compute::take(col.as_ref(), &idx_arr, None)?))
+            .collect()
+    }
+
     /// Clear the contents and shrink the capacity to the size of the batch (free up memory usage)
     fn clear_shrink(&mut self, num_rows: usize);
 
@@ -686,5 +718,63 @@ mod tests {
                 vec![Arc::clone(&p_b2[1]), Arc::clone(&p_b2[0])],
             ],
         );
+    }
+
+    #[test]
+    fn default_emit_indices_validates_bounds_before_consuming_state() {
+        use super::GroupValues;
+        use arrow::array::Int64Array;
+        use datafusion_common::Result;
+
+        struct FallbackGroupValues(Vec<i64>);
+
+        impl GroupValues for FallbackGroupValues {
+            fn intern(
+                &mut self,
+                _cols: &[ArrayRef],
+                _groups: &mut Vec<usize>,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            fn size(&self) -> usize {
+                self.0.capacity() * size_of::<i64>()
+            }
+            fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn emit(&mut self, _emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+                Ok(vec![Arc::new(Int64Array::from(std::mem::take(
+                    &mut self.0,
+                )))])
+            }
+            fn clear_shrink(&mut self, _num_rows: usize) {
+                self.0.clear();
+            }
+        }
+
+        let mut gv = FallbackGroupValues(vec![10, 20, 30]);
+        assert!(!gv.supports_values_preserving());
+        assert_eq!(gv.len(), 3);
+
+        // Out-of-bounds index (including > u32::MAX on 64-bit) must fail without
+        // consuming the stored groups in the fallback path.
+        let oob = if usize::BITS > 32 {
+            (u32::MAX as usize) + 1
+        } else {
+            3
+        };
+        assert!(gv.emit_indices(&[0, oob]).is_err());
+        assert_eq!(gv.len(), 3);
+        assert!(gv.emit_indices(&[3]).is_err());
+        assert_eq!(gv.len(), 3);
+
+        // Valid selection succeeds via UInt64Array gather and drains the table.
+        let emitted = gv.emit_indices(&[2, 0]).unwrap();
+        assert_eq!(gv.len(), 0);
+        let vals = emitted[0].as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(vals.values(), &[30, 10]);
     }
 }

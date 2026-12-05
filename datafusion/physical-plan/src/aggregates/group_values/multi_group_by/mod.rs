@@ -1785,6 +1785,16 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         true
     }
 
+    fn emit_indices(&mut self, indices: &[usize]) -> Result<Vec<ArrayRef>> {
+        let selection = GroupSelection::try_from_indices(indices, self.len())?;
+        let output = self.values_preserving(selection)?;
+        self.group_values = Self::build_group_columns(&self.schema)?;
+        self.map.clear(&mut self.map_size);
+        self.group_index_lists.clear();
+        self.using_external_hashes = false;
+        Ok(output)
+    }
+
     fn shrink_to_fit(&mut self) {
         self.map.shrink_to_fit(&mut self.map_size);
         // Scratch for one `intern` call.
@@ -3579,5 +3589,60 @@ mod tests {
         gv.emit(EmitTo::First(1)).unwrap();
         gv.intern(&cols, &mut groups).unwrap();
         assert!(gv.intern_with_hashes(&cols, &hashes, &mut groups).is_err());
+    }
+
+    #[test]
+    fn test_group_values_column_emit_indices_preserves_capacity_and_reinsertion() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("tag", DataType::Utf8View, true),
+        ]));
+        let mut gv = GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap();
+        let mut groups = Vec::new();
+
+        for cycle in 0..3_i64 {
+            let ids: ArrayRef = Arc::new(Int64Array::from(vec![
+                Some(cycle * 10 + 1),
+                None,
+                Some(cycle * 10 + 2),
+                Some(cycle * 10 + 1),
+            ]));
+            let t0 = format!("tag_{cycle}_a");
+            let t2 = format!("long_outlined_tag_value_for_cycle_{cycle}");
+            let tags: ArrayRef = Arc::new(StringViewArray::from(vec![
+                Some(t0.as_str()),
+                None,
+                Some(t2.as_str()),
+                Some(t0.as_str()),
+            ]));
+            if cycle % 2 == 0 {
+                gv.intern(&[ids, tags], &mut groups).unwrap();
+            } else {
+                let hashes = [0x101u64, 0x202, 0x303, 0x101];
+                gv.intern_with_hashes(&[ids, tags], &hashes, &mut groups)
+                    .unwrap();
+            }
+            assert_eq!(groups, vec![0, 1, 2, 0]);
+            let map_size_before = gv.map_size;
+            assert!(map_size_before > 0);
+
+            let emitted = gv.emit_indices(&[2, 1, 0]).unwrap();
+            assert!(gv.is_empty());
+            assert!(gv.group_index_lists.is_empty());
+            // Hash table capacity is preserved across emit_indices cycles.
+            assert_eq!(gv.map_size, map_size_before);
+
+            let out_ids = emitted[0].as_any().downcast_ref::<Int64Array>().unwrap();
+            let out_tags = emitted[1]
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert_eq!(out_ids.value(0), cycle * 10 + 2);
+            assert!(out_ids.is_null(1));
+            assert_eq!(out_ids.value(2), cycle * 10 + 1);
+            assert_eq!(out_tags.value(0), t2);
+            assert!(out_tags.is_null(1));
+            assert_eq!(out_tags.value(2), t0);
+        }
     }
 }

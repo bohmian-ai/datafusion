@@ -75,13 +75,26 @@ where
 
         let arr = as_primitive_array::<T>(&values[0])?;
         if arr.null_count() == 0 {
-            // Fast path: no nulls, so skip the per-element validity check and
-            // insert directly from the values buffer (mirrors `merge_batch`).
-            self.values.extend(arr.values().iter().copied());
+            // Fast path: no nulls; skip hashing & hash-set probing on
+            // consecutive duplicate values (common on sorted/clustered keys).
+            if let Some((&first, rest)) = arr.values().split_first() {
+                self.values.insert(first);
+                let mut prev = first;
+                for &value in rest {
+                    if value != prev {
+                        self.values.insert(value);
+                        prev = value;
+                    }
+                }
+            }
         } else {
-            arr.iter().flatten().for_each(|value| {
-                self.values.insert(value);
-            });
+            let mut prev: Option<T::Native> = None;
+            for value in arr.iter().flatten() {
+                if prev != Some(value) {
+                    self.values.insert(value);
+                    prev = Some(value);
+                }
+            }
         }
 
         Ok(())
@@ -646,5 +659,43 @@ mod tests {
         // Both should count the 3 distinct non-null values {1, 2, 3}.
         assert_eq!(dense_acc.evaluate().unwrap(), ScalarValue::Int64(Some(3)));
         assert_eq!(sparse_acc.evaluate().unwrap(), ScalarValue::Int64(Some(3)));
+    }
+
+    #[test]
+    fn primitive_distinct_count_consecutive_runs_single_and_alternating() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::Int64Type;
+
+        let mut acc =
+            PrimitiveDistinctCountAccumulator::<Int64Type>::new(&DataType::Int64);
+        // Empty batch
+        let empty: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+        acc.update_batch(&[empty]).unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Int64(Some(0)));
+
+        // Single-row batch
+        let single: ArrayRef = Arc::new(Int64Array::from(vec![42]));
+        acc.update_batch(&[single]).unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Int64(Some(1)));
+
+        // Clustered runs + alternating
+        let runs: ArrayRef = Arc::new(Int64Array::from(vec![
+            42, 42, 42, 100, 100, 100, 42, 200, 100, 200, 200,
+        ]));
+        acc.update_batch(&[runs]).unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Int64(Some(3)));
+
+        // Nulls interleaved with consecutive duplicates
+        let with_nulls: ArrayRef = Arc::new(Int64Array::from(vec![
+            None,
+            Some(300),
+            Some(300),
+            None,
+            Some(300),
+            Some(400),
+            None,
+        ]));
+        acc.update_batch(&[with_nulls]).unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Int64(Some(5)));
     }
 }

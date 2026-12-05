@@ -155,9 +155,394 @@ fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
-/// Lookahead distance (in rows) for prefetching two-level radix bucket
-/// descriptors during batch probing.
+/// Lookahead distance (in rows) for AMAC software-pipelined prefetching of
+/// hash-table `ctrl`/`slots` and out-of-line string buffers during batch probing.
 const PREFETCH_DISTANCE: usize = 16;
+
+/// Minimum flat-table slot count at which single-level mode issues `ctrl`/`slots`
+/// prefetches (tables smaller than 4096 slots fit in L1/L2 cache).
+const SINGLE_LEVEL_PREFETCH_MIN_SLOTS: usize = 4096;
+
+/// Number of control bytes probed in parallel per SwissTable group step.
+const GROUP_WIDTH: usize = 16;
+
+/// Portable 16-byte SWAR exact byte match on two `u64` words (zero carries
+/// across byte lanes; bit `i` of the returned `u16` is 1 iff byte `i == byte`).
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline]
+fn swar_match_byte_16(lo: u64, hi: u64, byte: u8) -> u16 {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const PACK_MUL: u64 = 0x0102_0408_1020_4080;
+
+    let splat = LO_BITS.wrapping_mul(byte as u64);
+
+    let x_lo = lo ^ splat;
+    let eq_lo = !(((x_lo & HI_MASK).wrapping_add(HI_MASK)) | x_lo | HI_MASK);
+    let m_lo = ((eq_lo >> 7).wrapping_mul(PACK_MUL) >> 56) as u8;
+
+    let x_hi = hi ^ splat;
+    let eq_hi = !(((x_hi & HI_MASK).wrapping_add(HI_MASK)) | x_hi | HI_MASK);
+    let m_hi = ((eq_hi >> 7).wrapping_mul(PACK_MUL) >> 56) as u8;
+
+    (m_lo as u16) | ((m_hi as u16) << 8)
+}
+
+/// 16-byte SwissTable control group loaded from `ctrl[pos..pos + 16]`.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct CtrlGroup(std::arch::x86_64::__m128i);
+
+#[cfg(target_arch = "x86_64")]
+impl CtrlGroup {
+    /// # Safety
+    /// `ptr` must be valid for reading [`GROUP_WIDTH`] (16) contiguous bytes.
+    #[inline]
+    unsafe fn load(ptr: *const u8) -> Self {
+        // SAFETY: SSE2 is baseline on all x86_64 targets; caller guarantees 16 readable bytes.
+        Self(unsafe { std::arch::x86_64::_mm_loadu_si128(ptr.cast()) })
+    }
+
+    #[inline]
+    fn match_byte(self, byte: u8) -> u16 {
+        // SAFETY: SSE2 is baseline on all x86_64 targets.
+        unsafe {
+            let cmp = std::arch::x86_64::_mm_cmpeq_epi8(
+                self.0,
+                std::arch::x86_64::_mm_set1_epi8(byte as i8),
+            );
+            std::arch::x86_64::_mm_movemask_epi8(cmp) as u16
+        }
+    }
+
+    #[inline]
+    fn match_empty(self) -> u16 {
+        self.match_byte(0)
+    }
+}
+
+/// 16-byte SwissTable control group loaded from `ctrl[pos..pos + 16]`.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+struct CtrlGroup(u64, u64);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl CtrlGroup {
+    /// # Safety
+    /// `ptr` must be valid for reading [`GROUP_WIDTH`] (16) contiguous bytes.
+    #[inline]
+    unsafe fn load(ptr: *const u8) -> Self {
+        // SAFETY: caller guarantees 16 readable bytes at `ptr`.
+        let bytes: [u8; GROUP_WIDTH] =
+            unsafe { ptr.cast::<[u8; GROUP_WIDTH]>().read_unaligned() };
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+            bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+            bytes[15],
+        ]);
+        Self(lo, hi)
+    }
+
+    #[inline]
+    fn match_byte(self, byte: u8) -> u16 {
+        swar_match_byte_16(self.0, self.1, byte)
+    }
+
+    #[inline]
+    fn match_empty(self) -> u16 {
+        self.match_byte(0)
+    }
+}
+
+/// Computes a non-zero 7-bit H2 tag from the top 7 bits of `hash` (high bit
+/// always set so `0` unambiguously marks an empty slot).
+#[inline]
+const fn h2_tag(hash: u64) -> u8 {
+    ((hash >> 57) as u8) | 0x80
+}
+
+/// 16-byte group-probed SwissTable with a separate 1-byte H2 tag directory
+/// (`ctrl`) and dense `slots` array, exposing direct `ctrl` + `slots`
+/// prefetching for 16-slot AMAC software-pipelined batch probing.
+///
+/// - `slots.len()` is either `0` (zero heap allocation) or a power of two
+///   `>= 16`.
+/// - When non-empty, `ctrl.len() == slots.len() + GROUP_WIDTH`, with
+///   `ctrl[cap..cap + GROUP_WIDTH]` mirroring `ctrl[0..GROUP_WIDTH]` so every
+///   16-byte group load at `ctrl[pos..pos + 16]` is contiguous and wrap-free.
+/// - `ctrl[i] == 0` marks an empty slot; `ctrl[i] == h2_tag(hash)` marks an
+///   occupied slot.
+/// - Load factor is strictly bounded to `<= 75%` (`growth_limit = cap - cap / 4`)
+///   with triangular 16-byte group probing.
+#[derive(Debug)]
+struct FlatTagTable<T: Copy + Default> {
+    ctrl: Vec<u8>,
+    slots: Vec<T>,
+    len: usize,
+    mask: usize,
+    growth_limit: usize,
+}
+
+impl<T: Copy + Default> FlatTagTable<T> {
+    /// Creates an empty table with zero heap allocation.
+    fn new() -> Self {
+        Self {
+            ctrl: Vec::new(),
+            slots: Vec::new(),
+            len: 0,
+            mask: 0,
+            growth_limit: 0,
+        }
+    }
+
+    /// Creates a table pre-allocated to hold at least `min_entries` without
+    /// resizing (`0` performs no heap allocation).
+    fn with_capacity(min_entries: usize) -> Self {
+        if min_entries == 0 {
+            return Self::new();
+        }
+        let needed = min_entries.saturating_mul(4).div_ceil(3).max(GROUP_WIDTH);
+        let cap = needed.next_power_of_two();
+        Self {
+            ctrl: vec![0u8; cap + GROUP_WIDTH],
+            slots: vec![T::default(); cap],
+            len: 0,
+            mask: cap - 1,
+            growth_limit: cap - (cap >> 2),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.growth_limit
+    }
+
+    #[inline]
+    fn allocation_size(&self) -> usize {
+        self.ctrl.allocated_size() + self.slots.allocated_size()
+    }
+
+    /// Writes `tag` into `ctrl[idx]` and its mirrored sentinel byte when
+    /// `idx < GROUP_WIDTH`.
+    #[inline]
+    fn set_ctrl(&mut self, idx: usize, tag: u8) {
+        let mirror = (idx.wrapping_sub(GROUP_WIDTH) & self.mask) + GROUP_WIDTH;
+        debug_assert!(idx < self.slots.len());
+        debug_assert!(mirror < self.ctrl.len());
+        // SAFETY: `idx < cap` and `mirror < cap + GROUP_WIDTH == self.ctrl.len()`.
+        unsafe {
+            *self.ctrl.get_unchecked_mut(idx) = tag;
+            *self.ctrl.get_unchecked_mut(mirror) = tag;
+        }
+    }
+
+    /// Removes all entries while preserving allocated `ctrl` and `slots`
+    /// capacity.
+    #[inline]
+    fn clear(&mut self) {
+        if !self.ctrl.is_empty() {
+            self.ctrl.fill(0);
+        }
+        self.len = 0;
+    }
+
+    /// Prefetches both the tag group (`ctrl[idx]`) and entry (`slots[idx]`) for
+    /// `hash` into L1 cache.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        if !self.slots.is_empty() {
+            let idx = (hash as usize) & self.mask;
+            // SAFETY: `idx <= self.mask < self.slots.len() < self.ctrl.len()`.
+            unsafe {
+                prefetch_read(self.ctrl.as_ptr().add(idx));
+                prefetch_read(self.slots.as_ptr().add(idx));
+            }
+        }
+    }
+
+    /// Searches for an occupied slot matching `hash` and `eq`.
+    #[inline]
+    fn find(&self, hash: u64, mut eq: impl FnMut(&T) -> bool) -> Option<&T> {
+        if self.len == 0 {
+            return None;
+        }
+        let tag = h2_tag(hash);
+        let mask = self.mask;
+        let mut pos = (hash as usize) & mask;
+        let mut stride = 0usize;
+        loop {
+            // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+            let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+            let mut matches = group.match_byte(tag);
+            while matches != 0 {
+                let bit = matches.trailing_zeros() as usize;
+                matches &= matches - 1;
+                let idx = (pos + bit) & mask;
+                // SAFETY: `idx <= mask < self.slots.len()`.
+                let slot = unsafe { self.slots.get_unchecked(idx) };
+                if eq(slot) {
+                    return Some(slot);
+                }
+            }
+            if group.match_empty() != 0 {
+                return None;
+            }
+            stride += GROUP_WIDTH;
+            pos = (pos + stride) & mask;
+        }
+    }
+
+    /// Probes for `hash` and `eq`, returning `Ok(slot)` on hit or
+    /// `Err(Some((idx, tag)))` on miss with spare capacity, or `Err(None)` on
+    /// miss at the exact capacity boundary.
+    #[inline]
+    fn probe(
+        &self,
+        hash: u64,
+        mut eq: impl FnMut(&T) -> bool,
+    ) -> std::result::Result<&T, Option<(usize, u8)>> {
+        if self.len < self.growth_limit {
+            let tag = h2_tag(hash);
+            let mask = self.mask;
+            let mut pos = (hash as usize) & mask;
+            let mut stride = 0usize;
+            loop {
+                // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+                let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+                let mut matches = group.match_byte(tag);
+                while matches != 0 {
+                    let bit = matches.trailing_zeros() as usize;
+                    matches &= matches - 1;
+                    let idx = (pos + bit) & mask;
+                    // SAFETY: `idx <= mask < self.slots.len()`.
+                    let slot = unsafe { self.slots.get_unchecked(idx) };
+                    if eq(slot) {
+                        return Ok(slot);
+                    }
+                }
+                let empty = group.match_empty();
+                if empty != 0 {
+                    let idx = (pos + empty.trailing_zeros() as usize) & mask;
+                    return Err(Some((idx, tag)));
+                }
+                stride += GROUP_WIDTH;
+                pos = (pos + stride) & mask;
+            }
+        } else if let Some(found) = self.find(hash, eq) {
+            Ok(found)
+        } else {
+            Err(None)
+        }
+    }
+
+    /// Writes `entry` directly into a previously probed vacant slot `(idx, tag)`.
+    #[inline]
+    fn insert_at_vacant(&mut self, idx: usize, tag: u8, entry: T) {
+        debug_assert!(idx < self.slots.len());
+        debug_assert_eq!(self.ctrl[idx], 0);
+        self.set_ctrl(idx, tag);
+        // SAFETY: `idx < self.slots.len()` from `probe`.
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = entry;
+        }
+        self.len += 1;
+    }
+
+    /// Inserts a unique entry, growing the table first if at `growth_limit`.
+    #[inline]
+    fn insert_unique(&mut self, hash: u64, entry: T, hasher: impl Fn(&T) -> u64) {
+        if self.len >= self.growth_limit {
+            self.grow(hasher);
+        }
+        let tag = h2_tag(hash);
+        let mask = self.mask;
+        let mut pos = (hash as usize) & mask;
+        let mut stride = 0usize;
+        loop {
+            // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+            let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+            let empty = group.match_empty();
+            if empty != 0 {
+                let idx = (pos + empty.trailing_zeros() as usize) & mask;
+                self.set_ctrl(idx, tag);
+                // SAFETY: `idx <= mask < self.slots.len()`.
+                unsafe {
+                    *self.slots.get_unchecked_mut(idx) = entry;
+                }
+                self.len += 1;
+                return;
+            }
+            stride += GROUP_WIDTH;
+            pos = (pos + stride) & mask;
+        }
+    }
+
+    /// Doubles the table capacity (or initializes to 16 slots) and rehashes all
+    /// occupied entries.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, hasher: impl Fn(&T) -> u64) {
+        let old_cap = self.slots.len();
+        let new_cap = if old_cap == 0 {
+            GROUP_WIDTH
+        } else {
+            old_cap
+                .checked_mul(2)
+                .expect("FlatTagTable capacity overflow")
+        };
+        let mut new_ctrl = vec![0u8; new_cap + GROUP_WIDTH];
+        let mut new_slots = vec![T::default(); new_cap];
+        let new_mask = new_cap - 1;
+
+        for i in 0..old_cap {
+            if self.ctrl[i] != 0 {
+                let entry = self.slots[i];
+                let h = hasher(&entry);
+                let tag = h2_tag(h);
+                let mut pos = (h as usize) & new_mask;
+                let mut stride = 0usize;
+                loop {
+                    // SAFETY: `pos <= new_mask < new_cap` and `new_ctrl.len() == new_cap + GROUP_WIDTH`.
+                    let group = unsafe { CtrlGroup::load(new_ctrl.as_ptr().add(pos)) };
+                    let empty = group.match_empty();
+                    if empty != 0 {
+                        let idx = (pos + empty.trailing_zeros() as usize) & new_mask;
+                        let mirror =
+                            (idx.wrapping_sub(GROUP_WIDTH) & new_mask) + GROUP_WIDTH;
+                        new_ctrl[idx] = tag;
+                        new_ctrl[mirror] = tag;
+                        new_slots[idx] = entry;
+                        break;
+                    }
+                    stride += GROUP_WIDTH;
+                    pos = (pos + stride) & new_mask;
+                }
+            }
+        }
+
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.growth_limit = new_cap - (new_cap >> 2);
+    }
+
+    /// Visits every occupied entry in the table.
+    fn for_each(&self, mut f: impl FnMut(&T)) {
+        for (&c, slot) in self.ctrl[..self.slots.len()].iter().zip(self.slots.iter()) {
+            if c != 0 {
+                f(slot);
+            }
+        }
+    }
+}
 
 /// Appends an out-of-line (`value.len() > 12`) byte slice into `in_progress`
 /// (flushing to `completed` if it would exceed [`BYTE_VIEW_MAX_BLOCK_SIZE`]),
@@ -196,14 +581,18 @@ where
     /// An equal entry was already present; holds its payload.
     Occupied(V),
     /// No matching entry was found in single-level mode with spare capacity;
-    /// holds the vacant slot for direct insertion without re-probing.
+    /// holds the vacant slot index and tag for direct insertion without re-probing.
     VacantSingle {
-        vacant: hashbrown::hash_table::VacantEntry<'a, Entry<V>>,
+        table: &'a mut FlatTagTable<Entry<V>>,
+        idx: usize,
+        tag: u8,
     },
     /// No matching entry was found in two-level mode with spare capacity;
-    /// holds the vacant slot and a mutable reference to the aggregate count.
+    /// holds the vacant slot index, tag, and aggregate count.
     VacantTwoLevel {
-        vacant: hashbrown::hash_table::VacantEntry<'a, Entry<V>>,
+        bucket: &'a mut FlatTagTable<Entry<V>>,
+        idx: usize,
+        tag: u8,
         len: &'a mut usize,
     },
     /// No matching entry was found, and the target table was at its exact
@@ -226,12 +615,17 @@ where
     #[inline]
     fn insert_vacant(self, entry: Entry<V>) -> bool {
         match self {
-            Self::VacantSingle { vacant } => {
-                vacant.insert(entry);
+            Self::VacantSingle { table, idx, tag } => {
+                table.insert_at_vacant(idx, tag, entry);
                 true
             }
-            Self::VacantTwoLevel { vacant, len } => {
-                vacant.insert(entry);
+            Self::VacantTwoLevel {
+                bucket,
+                idx,
+                tag,
+                len,
+            } => {
+                bucket.insert_at_vacant(idx, tag, entry);
                 *len += 1;
                 false
             }
@@ -245,20 +639,21 @@ where
 /// Adaptive single-level / two-level radix-partitioned hash table backing
 /// [`ArrowBytesViewMap`].
 ///
-/// Low-cardinality workloads stay on a single [`hashbrown::hash_table::HashTable`]
-/// with zero extra indirection. Once the entry count reaches
-/// [`TWO_LEVEL_THRESHOLD`], entries are partitioned into [`NUM_BUCKETS`]
-/// independent sub-tables by the top 8 bits of their hash, keeping per-bucket
-/// tables cache-resident and avoiding large contiguous rehash spikes.
+/// Low-cardinality workloads stay on a single [`FlatTagTable`] with zero extra
+/// indirection. Once the entry count reaches [`TWO_LEVEL_THRESHOLD`], entries
+/// are partitioned into [`NUM_BUCKETS`] independent sub-tables by the top 8
+/// bits of their hash, keeping per-bucket tables cache-resident and avoiding
+/// large contiguous rehash spikes while supporting 16-slot AMAC prefetching of
+/// both `ctrl` tags and `slots` entries.
 enum BytesViewTable<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
 {
     /// Single flat hash table used below [`TWO_LEVEL_THRESHOLD`].
-    Single(hashbrown::hash_table::HashTable<Entry<V>>),
+    Single(FlatTagTable<Entry<V>>),
     /// 256 radix-partitioned sub-tables indexed by the top 8 bits of `Entry::hash`.
     TwoLevel {
-        buckets: Box<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]>,
+        buckets: Box<[FlatTagTable<Entry<V>>; NUM_BUCKETS]>,
         len: usize,
     },
 }
@@ -269,7 +664,7 @@ where
 {
     /// Creates a single-level table pre-allocated for `capacity` entries.
     fn with_capacity(capacity: usize) -> Self {
-        Self::Single(hashbrown::hash_table::HashTable::with_capacity(capacity))
+        Self::Single(FlatTagTable::with_capacity(capacity))
     }
 
     /// Returns the total number of entries across all tables.
@@ -292,26 +687,19 @@ where
     fn capacity(&self) -> usize {
         match self {
             Self::Single(table) => table.capacity(),
-            Self::TwoLevel { buckets, .. } => buckets
-                .iter()
-                .map(hashbrown::hash_table::HashTable::capacity)
-                .sum(),
+            Self::TwoLevel { buckets, .. } => {
+                buckets.iter().map(FlatTagTable::capacity).sum()
+            }
         }
     }
 
     /// Visits every entry currently stored in the table.
     fn for_each_entry(&self, mut f: impl FnMut(&Entry<V>)) {
         match self {
-            Self::Single(table) => {
-                for entry in table.iter() {
-                    f(entry);
-                }
-            }
+            Self::Single(table) => table.for_each(&mut f),
             Self::TwoLevel { buckets, .. } => {
                 for bucket in buckets.iter() {
-                    for entry in bucket.iter() {
-                        f(entry);
-                    }
+                    bucket.for_each(&mut f);
                 }
             }
         }
@@ -328,18 +716,41 @@ where
         match self {
             Self::Single(table) => table.allocation_size(),
             Self::TwoLevel { buckets, .. } => {
-                size_of::<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]>()
-                    + buckets.iter().map(|b| b.allocation_size()).sum::<usize>()
+                size_of::<[FlatTagTable<Entry<V>>; NUM_BUCKETS]>()
+                    + buckets
+                        .iter()
+                        .map(FlatTagTable::allocation_size)
+                        .sum::<usize>()
             }
         }
     }
 
-    /// Prefetches the radix bucket descriptor for `hash` when in two-level mode.
+    /// Prefetches both the `ctrl` tag group and `slots` entry for `hash` into
+    /// L1 cache (in both large single-level tables and two-level radix buckets).
     #[inline]
     fn prefetch(&self, hash: u64) {
-        if let Self::TwoLevel { buckets, .. } = self {
-            let bucket_ptr = &raw const buckets[two_level_bucket(hash)];
-            prefetch_read(bucket_ptr);
+        match self {
+            Self::Single(table) => {
+                if table.slots.len() >= SINGLE_LEVEL_PREFETCH_MIN_SLOTS {
+                    table.prefetch(hash);
+                }
+            }
+            Self::TwoLevel { buckets, .. } => {
+                buckets[two_level_bucket(hash)].prefetch(two_level_sub_hash(hash));
+            }
+        }
+    }
+
+    /// Removes all entries while preserving allocated hash-table capacity.
+    fn clear(&mut self) {
+        match self {
+            Self::Single(table) => table.clear(),
+            Self::TwoLevel { buckets, len } => {
+                for bucket in buckets.iter_mut() {
+                    bucket.clear();
+                }
+                *len = 0;
+            }
         }
     }
 
@@ -356,38 +767,23 @@ where
         eq: impl FnMut(&Entry<V>) -> bool,
     ) -> BytesViewEntry<'_, V> {
         match self {
-            Self::Single(table) => {
-                if table.len() < table.capacity() {
-                    match table.entry(hash, eq, |h| h.hash) {
-                        hashbrown::hash_table::Entry::Occupied(occ) => {
-                            BytesViewEntry::Occupied(occ.get().payload)
-                        }
-                        hashbrown::hash_table::Entry::Vacant(vacant) => {
-                            BytesViewEntry::VacantSingle { vacant }
-                        }
-                    }
-                } else if let Some(found) = table.find(hash, eq) {
-                    BytesViewEntry::Occupied(found.payload)
-                } else {
-                    BytesViewEntry::MissNeedsGrow
-                }
-            }
+            Self::Single(table) => match table.probe(hash, eq) {
+                Ok(found) => BytesViewEntry::Occupied(found.payload),
+                Err(Some((idx, tag))) => BytesViewEntry::VacantSingle { table, idx, tag },
+                Err(None) => BytesViewEntry::MissNeedsGrow,
+            },
             Self::TwoLevel { buckets, len } => {
                 let sub_hash = two_level_sub_hash(hash);
                 let bucket = &mut buckets[two_level_bucket(hash)];
-                if bucket.len() < bucket.capacity() {
-                    match bucket.entry(sub_hash, eq, |h| two_level_sub_hash(h.hash)) {
-                        hashbrown::hash_table::Entry::Occupied(occ) => {
-                            BytesViewEntry::Occupied(occ.get().payload)
-                        }
-                        hashbrown::hash_table::Entry::Vacant(vacant) => {
-                            BytesViewEntry::VacantTwoLevel { vacant, len }
-                        }
-                    }
-                } else if let Some(found) = bucket.find(sub_hash, eq) {
-                    BytesViewEntry::Occupied(found.payload)
-                } else {
-                    BytesViewEntry::MissNeedsGrow
+                match bucket.probe(sub_hash, eq) {
+                    Ok(found) => BytesViewEntry::Occupied(found.payload),
+                    Err(Some((idx, tag))) => BytesViewEntry::VacantTwoLevel {
+                        bucket,
+                        idx,
+                        tag,
+                        len,
+                    },
+                    Err(None) => BytesViewEntry::MissNeedsGrow,
                 }
             }
         }
@@ -429,11 +825,8 @@ where
     /// Migrates all entries from the single flat table into 256 radix buckets.
     #[cold]
     fn promote_to_two_level(&mut self) {
-        let old = std::mem::replace(
-            self,
-            Self::Single(hashbrown::hash_table::HashTable::new()),
-        );
-        let Self::Single(mut table) = old else {
+        let old = std::mem::replace(self, Self::Single(FlatTagTable::new()));
+        let Self::Single(table) = old else {
             *self = old;
             return;
         };
@@ -442,22 +835,19 @@ where
         let per_bucket_cap = (len / NUM_BUCKETS).max(16);
         let mut buckets_vec = Vec::with_capacity(NUM_BUCKETS);
         for _ in 0..NUM_BUCKETS {
-            buckets_vec.push(hashbrown::hash_table::HashTable::with_capacity(
-                per_bucket_cap,
-            ));
+            buckets_vec.push(FlatTagTable::with_capacity(per_bucket_cap));
         }
-        let mut buckets: Box<[hashbrown::hash_table::HashTable<Entry<V>>; NUM_BUCKETS]> =
-            buckets_vec
-                .into_boxed_slice()
-                .try_into()
-                .expect("NUM_BUCKETS tables constructed");
+        let mut buckets: Box<[FlatTagTable<Entry<V>>; NUM_BUCKETS]> = buckets_vec
+            .into_boxed_slice()
+            .try_into()
+            .expect("NUM_BUCKETS tables constructed");
 
-        for entry in table.drain() {
+        table.for_each(|&entry| {
             let bucket = &mut buckets[two_level_bucket(entry.hash)];
             bucket.insert_unique(two_level_sub_hash(entry.hash), entry, |h| {
                 two_level_sub_hash(h.hash)
             });
-        }
+        });
 
         *self = Self::TwoLevel { buckets, len };
     }
@@ -539,6 +929,16 @@ where
             Self::with_capacity(self.output_type, self.initial_map_capacity);
         std::mem::swap(self, &mut new_self);
         new_self
+    }
+
+    /// Empties this map while preserving its allocated hash table, view, and
+    /// in-progress buffer capacities for warm reuse across emission cycles.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.views.clear();
+        self.in_progress.clear();
+        self.completed.clear();
+        self.null = None;
     }
 
     /// Empties this map and releases every allocation it holds, so
@@ -1067,7 +1467,7 @@ where
 /// for a separate builder index. For inline strings (<=12 bytes), the view
 /// contains the entire value. For out-of-line strings, the view contains
 /// buffer_index and offset pointing directly to our storage.
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Default)]
 struct Entry<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
@@ -1640,5 +2040,119 @@ mod tests {
         assert!(!map.map.is_two_level());
         assert!(map.is_empty());
         assert_eq!(map.size(), 0);
+    }
+
+    #[test]
+    fn flat_tag_table_handles_full_hash_collisions_and_resizes() {
+        let mut map = ArrowBytesViewMap::<usize>::new(OutputType::Utf8View);
+        let keys: Vec<String> = (0..128)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("short{i}")
+                } else {
+                    format!("long_colliding_url_value_number_{i:04}")
+                }
+            })
+            .collect();
+        let arr: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            keys.iter().map(String::as_str),
+        ));
+        // Force identical hash for every entry to stress linear probing and grow().
+        let colliding_hashes = vec![0xDEAD_BEEF_CAFE_BABEu64; keys.len()];
+        let mut next_id = 0usize;
+        let mut first_pass = Vec::new();
+        map.insert_if_new_with_hashes(
+            &arr,
+            &colliding_hashes,
+            |_| {
+                let id = next_id;
+                next_id += 1;
+                id
+            },
+            |id| first_pass.push(id),
+        );
+        assert_eq!(first_pass, (0..128).collect::<Vec<_>>());
+        assert_eq!(map.len(), 128);
+        assert!(map.size() > 0);
+
+        // Second pass with the same colliding hashes must hit every existing entry.
+        let mut second_pass = Vec::new();
+        map.insert_if_new_with_hashes(
+            &arr,
+            &colliding_hashes,
+            |_| panic!("unexpected new key on duplicate colliding probe"),
+            |id| second_pass.push(id),
+        );
+        assert_eq!(second_pass, first_pass);
+    }
+
+    #[test]
+    fn ctrl_group_simd_and_swar_parity() {
+        // Test tricky adjacent bytes (0x00 followed by 0x01, high-bit tags,
+        // all-equal, single-position matches across all 16 lanes).
+        let patterns: [[u8; 16]; 5] = [
+            [
+                0x00, 0x01, 0x00, 0x01, 0x80, 0x81, 0xFE, 0xFF, 0x00, 0x01, 0x7F, 0x80,
+                0x00, 0x00, 0x01, 0xFF,
+            ],
+            [0x00; 16],
+            [0x80; 16],
+            [
+                0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B,
+                0x8C, 0x8D, 0x8E, 0x8F,
+            ],
+            [
+                0xFF, 0x00, 0x01, 0x80, 0x00, 0xFF, 0x80, 0x01, 0x01, 0x00, 0x80, 0xFF,
+                0x00, 0x01, 0xFF, 0x80,
+            ],
+        ];
+        let needles = [0x00u8, 0x01, 0x7F, 0x80, 0x81, 0x8F, 0xFE, 0xFF];
+        for buf in &patterns {
+            let group = unsafe { CtrlGroup::load(buf.as_ptr()) };
+            let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            for &needle in &needles {
+                let mut expected = 0u16;
+                for (i, &b) in buf.iter().enumerate() {
+                    if b == needle {
+                        expected |= 1u16 << i;
+                    }
+                }
+                assert_eq!(group.match_byte(needle), expected);
+                assert_eq!(swar_match_byte_16(lo, hi, needle), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn flat_tag_table_wraparound_mirror_and_clear() {
+        let mut table: FlatTagTable<(u64, usize)> = FlatTagTable::with_capacity(12);
+        // 75% load factor on cap=16 -> growth_limit == 12, ctrl.len() == 32.
+        assert_eq!(table.slots.len(), 16);
+        assert_eq!(table.ctrl.len(), 16 + GROUP_WIDTH);
+        assert_eq!(table.capacity(), 12);
+
+        // Insert 12 colliding entries starting at slot 14 so they wrap around 0..10.
+        let base_hash = (0xABu64 << 57) | 0x0E;
+        for i in 0..12usize {
+            table.insert_unique(base_hash, (base_hash, i), |e| e.0);
+        }
+        assert_eq!(table.len(), 12);
+        // Mirror invariant: ctrl[cap..cap+16] == ctrl[0..16].
+        assert_eq!(
+            &table.ctrl[0..GROUP_WIDTH],
+            &table.ctrl[16..16 + GROUP_WIDTH]
+        );
+        for i in 0..12usize {
+            assert_eq!(table.find(base_hash, |e| e.1 == i), Some(&(base_hash, i)));
+        }
+
+        // Clear preserves allocations and clears mirrored sentinel bytes.
+        let alloc_before = table.allocation_size();
+        table.clear();
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.allocation_size(), alloc_before);
+        assert!(table.ctrl.iter().all(|&b| b == 0));
+        assert!(table.find(base_hash, |e| e.1 == 0).is_none());
     }
 }

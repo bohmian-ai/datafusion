@@ -26,14 +26,16 @@ impl AggregateHashTable<SingleMarker> {
         state_schema: SchemaRef,
         batch_size: usize,
     ) -> Result<Self> {
-        Self::new_with_filters(
+        let mut table = Self::new_with_filters(
             agg,
             partition,
             output_schema,
             state_schema,
             batch_size,
             agg.filter_expr().to_vec(),
-        )
+        )?;
+        table.top_k_limit = agg.top_k_limit();
+        Ok(table)
     }
 
     /// Emits the next batch of aggregated group keys and final aggregate values.

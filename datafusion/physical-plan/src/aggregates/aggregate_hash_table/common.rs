@@ -3,15 +3,21 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, UInt32Array, UInt64Array, new_empty_array,
+    new_null_array,
 };
-use arrow::compute::{filter_record_batch, prep_null_mask_filter};
-use arrow::datatypes::SchemaRef;
+use arrow::buffer::NullBuffer;
+use arrow::compute::{filter_record_batch, prep_null_mask_filter, take};
+use arrow::datatypes::{
+    DataType, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, SchemaRef, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -28,8 +34,8 @@ use crate::aggregates::group_values::{
 };
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{
-    AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by,
-    group_id_array, max_duplicate_ordinal,
+    AggregateExec, AggregateTopK, PhysicalGroupBy, aggregate_expressions,
+    evaluate_group_by, group_id_array, max_duplicate_ordinal,
 };
 
 use super::AggregateTableMetrics;
@@ -144,6 +150,11 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
     /// match the frozen groups before the next spill or end-of-input flush.
     pub(super) has_accumulated_state: bool,
 
+    /// Optional fused Top-K emission specification for `Final` / `Single`
+    /// aggregation when an ancestor `SortExec(fetch: Some(k))` orders by a
+    /// single primitive numeric aggregate column.
+    pub(super) top_k_limit: Option<AggregateTopK>,
+
     /// Lifecycle-specific state: building stage / outputting stage.
     pub(super) state: AggregateHashTableState,
 
@@ -213,6 +224,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             frozen_groups_limit,
             has_discarded_limited_groups: false,
             has_accumulated_state: false,
+            top_k_limit: None,
             state: AggregateHashTableState::Building(AggregateHashTableBuffer {
                 group_by: Arc::clone(agg.group_by()),
                 group_values,
@@ -427,11 +439,11 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             return Ok(());
         }
 
-        let take_indices = arrow::array::UInt32Array::from(matched_rows);
+        let take_indices = UInt32Array::from(matched_rows);
         let filtered_columns = batch
             .columns()
             .iter()
-            .map(|col| arrow::compute::take(col.as_ref(), &take_indices, None))
+            .map(|col| take(col.as_ref(), &take_indices, None))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let filtered_batch = RecordBatch::try_new(batch.schema(), filtered_columns)?;
 
@@ -491,18 +503,18 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     }
 
                     // Accumulator output consumes internal state. Materialize all
-                    // groups once, then slice the materialized batch on later polls.
-                    let emit_to = EmitTo::All;
+                    // groups once (or only the top-K groups when fused Top-K
+                    // emission applies), then slice the materialized batch on
+                    // later polls.
+                    let top_k_limit = self.top_k_limit;
                     let columns = self.group_by_metrics.time_emitting(|| {
-                        let mut columns = state.group_values.emit(emit_to)?;
-                        for (idx, acc) in state.accumulators.iter_mut().enumerate() {
-                            columns.extend(accumulator_metrics.time(
-                                idx,
-                                accumulator_phase,
-                                || materialize_accumulator_fn(acc, emit_to),
-                            )?);
-                        }
-                        Ok::<_, datafusion_common::DataFusionError>(columns)
+                        materialize_output_columns(
+                            &mut state,
+                            &accumulator_metrics,
+                            materialize_accumulator_fn,
+                            accumulator_phase,
+                            top_k_limit,
+                        )
                     })?;
 
                     let batch = RecordBatch::try_new(output_schema, columns)?;
@@ -545,22 +557,20 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let output_schema = Arc::clone(&self.output_schema);
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
+        let top_k_limit = self.top_k_limit;
         let state = self.state.building_mut();
         if state.group_values.is_empty() {
             return Ok(None);
         }
 
-        let emit_to = EmitTo::All;
         let columns = group_by_metrics.time_emitting(|| {
-            let mut columns = state.group_values.emit(emit_to)?;
-            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
-                columns.extend(accumulator_metrics.time(
-                    idx,
-                    accumulator_phase,
-                    || materialize_accumulator_fn(acc, emit_to),
-                )?);
-            }
-            Ok::<_, datafusion_common::DataFusionError>(columns)
+            materialize_output_columns(
+                state,
+                &accumulator_metrics,
+                materialize_accumulator_fn,
+                accumulator_phase,
+                top_k_limit,
+            )
         })?;
 
         let batch = RecordBatch::try_new(output_schema, columns)?;
@@ -1197,6 +1207,357 @@ impl AggregateHashTableState {
     }
 }
 
+/// Total ordering used by [`select_top_k_indices`], matching Arrow's `SortExec`
+/// ordering (including `f32::total_cmp` / `f64::total_cmp` for floats).
+trait TopKOrd: Copy {
+    fn topk_cmp(self, other: Self) -> Ordering;
+}
+
+macro_rules! impl_topk_ord_int {
+    ($($t:ty),+ $(,)?) => {
+        $(impl TopKOrd for $t {
+            #[inline]
+            fn topk_cmp(self, other: Self) -> Ordering {
+                self.cmp(&other)
+            }
+        })+
+    };
+}
+
+impl_topk_ord_int!(i8, i16, i32, i64, u8, u16, u32, u64, i128);
+
+impl TopKOrd for f32 {
+    #[inline]
+    fn topk_cmp(self, other: Self) -> Ordering {
+        self.total_cmp(&other)
+    }
+}
+
+impl TopKOrd for f64 {
+    #[inline]
+    fn topk_cmp(self, other: Self) -> Ordering {
+        self.total_cmp(&other)
+    }
+}
+
+/// BinaryHeap entry for `DESC` Top-K: places the *smallest* (worst) value at
+/// the max-heap root so it can be evicted when a larger value arrives.
+#[derive(Copy, Clone)]
+struct DescWorstFirst<T: TopKOrd>(T, usize);
+
+impl<T: TopKOrd> PartialEq for DescWorstFirst<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.topk_cmp(other.0) == Ordering::Equal && self.1 == other.1
+    }
+}
+
+impl<T: TopKOrd> Eq for DescWorstFirst<T> {}
+
+impl<T: TopKOrd> PartialOrd for DescWorstFirst<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: TopKOrd> Ord for DescWorstFirst<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order so the smallest value is the max-heap root.
+        other.0.topk_cmp(self.0).then_with(|| self.1.cmp(&other.1))
+    }
+}
+
+/// BinaryHeap entry for `ASC` Top-K: places the *largest* (worst) value at
+/// the max-heap root so it can be evicted when a smaller value arrives.
+#[derive(Copy, Clone)]
+struct AscWorstFirst<T: TopKOrd>(T, usize);
+
+impl<T: TopKOrd> PartialEq for AscWorstFirst<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.topk_cmp(other.0) == Ordering::Equal && self.1 == other.1
+    }
+}
+
+impl<T: TopKOrd> Eq for AscWorstFirst<T> {}
+
+impl<T: TopKOrd> PartialOrd for AscWorstFirst<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: TopKOrd> Ord for AscWorstFirst<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.topk_cmp(other.0).then_with(|| self.1.cmp(&other.1))
+    }
+}
+
+/// Selects at most `limit` non-null indices from `values` in `O(N log K)`
+/// worst-case time and `O(K)` auxiliary space using a bounded `limit`-element
+/// heap with a register-cached worst threshold.
+fn select_top_k_non_null<T: TopKOrd>(
+    values: &[T],
+    nulls: Option<&NullBuffer>,
+    descending: bool,
+    limit: usize,
+) -> Vec<usize> {
+    if limit == 0 || values.is_empty() {
+        return Vec::new();
+    }
+
+    if descending {
+        let mut heap: BinaryHeap<DescWorstFirst<T>> = BinaryHeap::with_capacity(limit);
+        let mut worst: Option<T> = None;
+        match nulls {
+            None => {
+                for (idx, &val) in values.iter().enumerate() {
+                    if let Some(w) = worst {
+                        if val.topk_cmp(w) == Ordering::Greater {
+                            *heap.peek_mut().expect("heap is non-empty") =
+                                DescWorstFirst(val, idx);
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    } else {
+                        heap.push(DescWorstFirst(val, idx));
+                        if heap.len() == limit {
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    }
+                }
+            }
+            Some(null_buf) => {
+                for (idx, &val) in values.iter().enumerate() {
+                    if !null_buf.is_valid(idx) {
+                        continue;
+                    }
+                    if let Some(w) = worst {
+                        if val.topk_cmp(w) == Ordering::Greater {
+                            *heap.peek_mut().expect("heap is non-empty") =
+                                DescWorstFirst(val, idx);
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    } else {
+                        heap.push(DescWorstFirst(val, idx));
+                        if heap.len() == limit {
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    }
+                }
+            }
+        }
+        heap.into_iter().map(|entry| entry.1).collect()
+    } else {
+        let mut heap: BinaryHeap<AscWorstFirst<T>> = BinaryHeap::with_capacity(limit);
+        let mut worst: Option<T> = None;
+        match nulls {
+            None => {
+                for (idx, &val) in values.iter().enumerate() {
+                    if let Some(w) = worst {
+                        if val.topk_cmp(w) == Ordering::Less {
+                            *heap.peek_mut().expect("heap is non-empty") =
+                                AscWorstFirst(val, idx);
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    } else {
+                        heap.push(AscWorstFirst(val, idx));
+                        if heap.len() == limit {
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    }
+                }
+            }
+            Some(null_buf) => {
+                for (idx, &val) in values.iter().enumerate() {
+                    if !null_buf.is_valid(idx) {
+                        continue;
+                    }
+                    if let Some(w) = worst {
+                        if val.topk_cmp(w) == Ordering::Less {
+                            *heap.peek_mut().expect("heap is non-empty") =
+                                AscWorstFirst(val, idx);
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    } else {
+                        heap.push(AscWorstFirst(val, idx));
+                        if heap.len() == limit {
+                            worst = Some(heap.peek().expect("heap is non-empty").0);
+                        }
+                    }
+                }
+            }
+        }
+        heap.into_iter().map(|entry| entry.1).collect()
+    }
+}
+
+/// Selects `top_k.limit` winning row indices from a primitive numeric slice,
+/// respecting `descending` and `nulls_first`.
+fn select_top_k_primitive<T: TopKOrd>(
+    values: &[T],
+    nulls: Option<&NullBuffer>,
+    top_k: AggregateTopK,
+) -> Vec<usize> {
+    let nulls = nulls.filter(|nb| nb.null_count() > 0);
+    let Some(null_buf) = nulls else {
+        return select_top_k_non_null(values, None, top_k.descending, top_k.limit);
+    };
+
+    if top_k.nulls_first {
+        let mut out = Vec::with_capacity(top_k.limit);
+        for idx in 0..values.len() {
+            if !null_buf.is_valid(idx) {
+                out.push(idx);
+                if out.len() == top_k.limit {
+                    return out;
+                }
+            }
+        }
+        let rem = top_k.limit - out.len();
+        out.extend(select_top_k_non_null(
+            values,
+            Some(null_buf),
+            top_k.descending,
+            rem,
+        ));
+        out
+    } else {
+        let mut out =
+            select_top_k_non_null(values, Some(null_buf), top_k.descending, top_k.limit);
+        if out.len() < top_k.limit {
+            for idx in 0..values.len() {
+                if !null_buf.is_valid(idx) {
+                    out.push(idx);
+                    if out.len() == top_k.limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Selects the `top_k.limit` winning group indices for a primitive numeric
+/// aggregate output array in `O(N log K)` worst-case time and `O(K)` auxiliary
+/// space, or returns `None` when no pruning applies (`limit == 0`,
+/// `array.len() <= limit`, or unsupported data type).
+pub(in crate::aggregates) fn select_top_k_indices(
+    array: &dyn Array,
+    top_k: AggregateTopK,
+) -> Option<Vec<usize>> {
+    if top_k.limit == 0 || array.len() <= top_k.limit {
+        return None;
+    }
+
+    macro_rules! dispatch {
+        ($ty:ty) => {{
+            let arr = array.as_primitive::<$ty>();
+            Some(select_top_k_primitive(
+                arr.values().as_ref(),
+                arr.nulls(),
+                top_k,
+            ))
+        }};
+    }
+
+    match array.data_type() {
+        DataType::Int8 => dispatch!(Int8Type),
+        DataType::Int16 => dispatch!(Int16Type),
+        DataType::Int32 => dispatch!(Int32Type),
+        DataType::Int64 => dispatch!(Int64Type),
+        DataType::UInt8 => dispatch!(UInt8Type),
+        DataType::UInt16 => dispatch!(UInt16Type),
+        DataType::UInt32 => dispatch!(UInt32Type),
+        DataType::UInt64 => dispatch!(UInt64Type),
+        DataType::Float32 => dispatch!(Float32Type),
+        DataType::Float64 => dispatch!(Float64Type),
+        DataType::Decimal128(_, _) => dispatch!(Decimal128Type),
+        _ => None,
+    }
+}
+
+/// Materializes group key columns and accumulator outputs from `state`.
+///
+/// When `top_k_limit` is `Some(top_k)` and
+/// `state.group_values.len() > top_k.limit.saturating_mul(2)`, evaluates only
+/// `state.accumulators[top_k.aggr_idx]` first, selects at most `top_k.limit`
+/// winning group indices in `O(N log K)` worst-case time and `O(K)` auxiliary
+/// space, and emits only those selected group keys via
+/// [`GroupValues::emit_indices`] and gathered accumulator outputs.
+fn materialize_output_columns(
+    state: &mut AggregateHashTableBuffer,
+    accumulator_metrics: &AggregateAccumulatorMetrics,
+    materialize_accumulator_fn: MaterializeAccumulatorFn,
+    accumulator_phase: AccumulatorPhase,
+    top_k_limit: Option<AggregateTopK>,
+) -> Result<Vec<ArrayRef>> {
+    let emit_to = EmitTo::All;
+
+    if let Some(top_k) = top_k_limit
+        && top_k.limit > 0
+        && state.group_values.len() > top_k.limit.saturating_mul(2)
+        && top_k.aggr_idx < state.accumulators.len()
+    {
+        let sort_aggr_cols =
+            accumulator_metrics.time(top_k.aggr_idx, accumulator_phase, || {
+                materialize_accumulator_fn(
+                    &mut state.accumulators[top_k.aggr_idx],
+                    emit_to,
+                )
+            })?;
+
+        if sort_aggr_cols.len() == 1
+            && let Some(top_indices) =
+                select_top_k_indices(sort_aggr_cols[0].as_ref(), top_k)
+        {
+            let mut columns = state.group_values.emit_indices(&top_indices)?;
+            let idx_arr =
+                UInt64Array::from_iter_values(top_indices.iter().map(|&i| i as u64));
+            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                if idx == top_k.aggr_idx {
+                    columns.push(take(sort_aggr_cols[0].as_ref(), &idx_arr, None)?);
+                } else {
+                    let evaluated =
+                        accumulator_metrics.time(idx, accumulator_phase, || {
+                            materialize_accumulator_fn(acc, emit_to)
+                        })?;
+                    for col in evaluated {
+                        columns.push(take(col.as_ref(), &idx_arr, None)?);
+                    }
+                }
+            }
+            return Ok(columns);
+        }
+
+        // Unsupported data type or multi-column state: reuse the already
+        // evaluated `sort_aggr_cols` and emit all groups normally.
+        let mut columns = state.group_values.emit(emit_to)?;
+        for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+            if idx == top_k.aggr_idx {
+                columns.extend(sort_aggr_cols.iter().cloned());
+            } else {
+                columns.extend(accumulator_metrics.time(
+                    idx,
+                    accumulator_phase,
+                    || materialize_accumulator_fn(acc, emit_to),
+                )?);
+            }
+        }
+        return Ok(columns);
+    }
+
+    let mut columns = state.group_values.emit(emit_to)?;
+    for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+        columns.extend(accumulator_metrics.time(idx, accumulator_phase, || {
+            materialize_accumulator_fn(acc, emit_to)
+        })?);
+    }
+    Ok(columns)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1349,5 +1710,154 @@ mod tests {
             .downcast_ref::<Int32Array>()
             .unwrap();
         (0..array.len()).map(|idx| array.value(idx)).collect()
+    }
+
+    #[test]
+    fn select_top_k_indices_desc_asc_nulls_and_nan() {
+        use arrow::array::{Decimal128Array, Float64Array};
+
+        let ints = Int64Array::from(vec![
+            Some(10),
+            None,
+            Some(50),
+            Some(30),
+            None,
+            Some(50),
+            Some(-5),
+        ]);
+
+        // DESC NULLS LAST, limit = 3 -> [50, 50, 30]
+        let desc_nl = select_top_k_indices(
+            &ints,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: true,
+                nulls_first: false,
+                limit: 3,
+            },
+        )
+        .unwrap();
+        let mut vals: Vec<Option<i64>> = desc_nl
+            .iter()
+            .map(|&i| (!ints.is_null(i)).then(|| ints.value(i)))
+            .collect();
+        vals.sort_by(|a, b| b.cmp(a));
+        assert_eq!(vals, vec![Some(50), Some(50), Some(30)]);
+
+        // DESC NULLS FIRST, limit = 3 -> [None, None, Some(50)]
+        let desc_nf = select_top_k_indices(
+            &ints,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: true,
+                nulls_first: true,
+                limit: 3,
+            },
+        )
+        .unwrap();
+        let null_cnt = desc_nf.iter().filter(|&&i| ints.is_null(i)).count();
+        let non_null: Vec<i64> = desc_nf
+            .iter()
+            .filter(|&&i| !ints.is_null(i))
+            .map(|&i| ints.value(i))
+            .collect();
+        assert_eq!(null_cnt, 2);
+        assert_eq!(non_null, vec![50]);
+
+        // ASC NULLS LAST, limit = 2 -> [-5, 10]
+        let asc_nl = select_top_k_indices(
+            &ints,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: false,
+                nulls_first: false,
+                limit: 2,
+            },
+        )
+        .unwrap();
+        let mut asc_vals: Vec<i64> = asc_nl.iter().map(|&i| ints.value(i)).collect();
+        asc_vals.sort_unstable();
+        assert_eq!(asc_vals, vec![-5, 10]);
+
+        // ASC NULLS LAST, limit = 6 (requires padding with 1 null)
+        let asc_pad = select_top_k_indices(
+            &ints,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: false,
+                nulls_first: false,
+                limit: 6,
+            },
+        )
+        .unwrap();
+        assert_eq!(asc_pad.len(), 6);
+        assert_eq!(asc_pad.iter().filter(|&&i| ints.is_null(i)).count(), 1);
+
+        // limit >= len returns None (no pruning needed)
+        assert!(
+            select_top_k_indices(
+                &ints,
+                AggregateTopK {
+                    aggr_idx: 0,
+                    descending: true,
+                    nulls_first: false,
+                    limit: 7,
+                },
+            )
+            .is_none()
+        );
+
+        // Float64 NaN total_cmp ordering: NaN > +inf > ... > -inf
+        let floats = Float64Array::from(vec![
+            Some(1.0),
+            Some(f64::NAN),
+            Some(-0.0),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ]);
+        let f_desc = select_top_k_indices(
+            &floats,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: true,
+                nulls_first: false,
+                limit: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(f_desc.len(), 2);
+        assert!(f_desc.iter().any(|&i| floats.value(i).is_nan()));
+        assert!(f_desc.iter().any(|&i| floats.value(i) == f64::INFINITY));
+
+        let f_asc = select_top_k_indices(
+            &floats,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: false,
+                nulls_first: false,
+                limit: 2,
+            },
+        )
+        .unwrap();
+        let mut f_asc_vals: Vec<f64> = f_asc.iter().map(|&i| floats.value(i)).collect();
+        f_asc_vals.sort_by(f64::total_cmp);
+        assert_eq!(f_asc_vals[0], f64::NEG_INFINITY);
+        assert_eq!(f_asc_vals[1].to_bits(), (-0.0_f64).to_bits());
+
+        // Decimal128 support
+        let dec = Decimal128Array::from(vec![Some(100), Some(500), Some(200), Some(400)]);
+        let d_desc = select_top_k_indices(
+            &dec,
+            AggregateTopK {
+                aggr_idx: 0,
+                descending: true,
+                nulls_first: false,
+                limit: 2,
+            },
+        )
+        .unwrap();
+        let mut d_vals: Vec<i128> = d_desc.iter().map(|&i| dec.value(i)).collect();
+        d_vals.sort_by(|a, b| b.cmp(a));
+        assert_eq!(d_vals, vec![500, 400]);
     }
 }

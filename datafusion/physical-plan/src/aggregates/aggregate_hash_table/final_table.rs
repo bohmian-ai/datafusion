@@ -27,14 +27,16 @@ impl AggregateHashTable<FinalMarker> {
         output_schema: SchemaRef,
         batch_size: usize,
     ) -> Result<Self> {
-        Self::new_with_filters(
+        let mut table = Self::new_with_filters(
             agg,
             partition,
             output_schema,
             Arc::clone(&agg.input().schema()),
             batch_size,
             vec![None; agg.aggr_expr().len()],
-        )
+        )?;
+        table.top_k_limit = agg.top_k_limit();
+        Ok(table)
     }
 
     /// Emits the next batch of aggregated group keys and final aggregate values.

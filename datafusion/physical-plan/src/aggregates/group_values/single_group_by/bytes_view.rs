@@ -234,6 +234,19 @@ impl GroupValues for GroupValuesBytesView {
         true
     }
 
+    fn emit_indices(
+        &mut self,
+        indices: &[usize],
+    ) -> datafusion_common::Result<Vec<ArrayRef>> {
+        let selection = GroupSelection::try_from_indices(indices, self.len())?;
+        let cols = self.values_preserving(selection)?;
+        // Preserve map/view/in-progress capacities for warm reuse across cycles.
+        self.map.clear();
+        self.num_groups = 0;
+        self.using_external_hashes = false;
+        Ok(cols)
+    }
+
     fn clear_shrink(&mut self, _num_rows: usize) {
         // Callers use this to hand memory back before spilling or sorting, so
         // release the map's allocations rather than restoring the warm up
@@ -400,5 +413,71 @@ mod tests {
             .intern_with_hashes(&[arr], &hashes, &mut groups)
             .unwrap();
         assert_eq!(groups, vec![0, 1]);
+    }
+
+    #[test]
+    fn emit_indices_handles_inline_outlined_and_nulls() {
+        use arrow::array::AsArray;
+        let mut gv = GroupValuesBytesView::new(OutputType::Utf8View);
+        let input: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            None,
+            Some("https://example.com/outlined/url/path/one"),
+            Some("tiny"),
+            Some("https://example.com/outlined/url/path/two"),
+        ]));
+        let mut groups = Vec::new();
+        gv.intern(&[input], &mut groups).unwrap();
+        assert_eq!(gv.len(), 5);
+
+        let emitted = gv.emit_indices(&[4, 1, 0, 2]).unwrap();
+        assert!(gv.is_empty());
+        let out = emitted[0].as_string_view();
+        assert_eq!(out.len(), 4);
+        assert_eq!(out.value(0), "https://example.com/outlined/url/path/two");
+        assert!(out.is_null(1));
+        assert_eq!(out.value(2), "short");
+        assert_eq!(out.value(3), "https://example.com/outlined/url/path/one");
+    }
+
+    #[test]
+    fn emit_indices_preserves_capacity_and_supports_reinsertion_cycles() {
+        use arrow::array::AsArray;
+        let mut gv = GroupValuesBytesView::new(OutputType::Utf8View);
+        let empty_struct = size_of::<GroupValuesBytesView>();
+        let mut groups = Vec::new();
+
+        for cycle in 0..3usize {
+            let s_short = format!("s_{cycle}");
+            let s_long = format!("https://example.com/cycle/{cycle}/long_outlined_key");
+            let input: ArrayRef = Arc::new(StringViewArray::from(vec![
+                Some(s_short.as_str()),
+                None,
+                Some(s_long.as_str()),
+                Some(s_short.as_str()),
+            ]));
+            if cycle % 2 == 0 {
+                gv.intern(&[input], &mut groups).unwrap();
+            } else {
+                let hashes = vec![101u64, 202, 303, 101];
+                gv.intern_with_hashes(&[input], &hashes, &mut groups)
+                    .unwrap();
+            }
+            assert_eq!(groups, vec![0, 1, 2, 0]);
+
+            let emitted = gv.emit_indices(&[2, 1, 0]).unwrap();
+            assert!(gv.is_empty());
+            // Hash table and buffers stay warm rather than releasing to empty.
+            assert!(
+                gv.size() > empty_struct + INITIAL_MAP_CAPACITY,
+                "expected warm allocation after emit_indices, got {}",
+                gv.size()
+            );
+
+            let out = emitted[0].as_string_view();
+            assert_eq!(out.value(0), s_long);
+            assert!(out.is_null(1));
+            assert_eq!(out.value(2), s_short);
+        }
     }
 }

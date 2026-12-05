@@ -20,7 +20,7 @@ use crate::limit_pushdown::LimitPushdown;
 use crate::limited_distinct_aggregation::LimitedDistinctAggregation;
 use crate::output_requirements::OutputRequirements;
 use crate::projection_pushdown::ProjectionPushdown;
-use crate::topk_aggregation::TopKAggregation;
+use crate::topk_aggregation::{PushTopKIntoAggregate, TopKAggregation};
 use crate::topk_repartition::TopKRepartition;
 use crate::update_aggr_exprs::OptimizeAggregateOrder;
 
@@ -274,6 +274,9 @@ impl PhysicalOptimizer {
             // are not present, the load of executors such as join or union will be
             // reduced by narrowing their input tables.
             Arc::new(ProjectionPushdown::new()),
+            // Push single-column Top-K bounds from SortExec(fetch=K) into Final/Single
+            // AggregateExec for fused Top-K emission without materializing all groups.
+            Arc::new(PushTopKIntoAggregate::new()),
             // PushdownSort: Detect sorts that can be pushed down to data sources.
             Arc::new(PushdownSort::new()),
             Arc::new(EnsureCooperative::new()),

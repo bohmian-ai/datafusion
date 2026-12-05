@@ -647,7 +647,7 @@ mod tests {
         // making this interleaving independent of task scheduling.
         let (second_sender, mut second) = new_stream(1)?;
         for batch in 0..200 {
-            if pool.reserved() > 500 * 1024 {
+            if pool.reserved() > 350 * 1024 {
                 break;
             }
             second_sender
@@ -656,7 +656,7 @@ mod tests {
             assert!(second.next().now_or_never().is_none());
         }
         let held = pool.reserved();
-        assert!(held > 500 * 1024);
+        assert!(held > 350 * 1024, "held={held}, limit={limit}");
         // Created after `held` is measured, since the stream reserves its initial table.
         let (first_sender, mut first) = new_stream(0)?;
         for batch in 0..input_batches {

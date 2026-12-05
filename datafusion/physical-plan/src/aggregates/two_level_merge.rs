@@ -4314,7 +4314,8 @@ mod tests {
         // streams early without polling them, sibling Final partitions must
         // still receive 100% of their rows rather than having the shared
         // TwoLevelMergeHub cancelled out from under them.
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let partitions: Vec<Vec<RecordBatch>> = (0..4)
             .map(|p| {
                 let ids: Vec<i64> = (0..50).map(|i| p * 50 + i).collect();
@@ -4394,10 +4395,8 @@ mod tests {
         drop(s3);
 
         // Partitions 1 and 2 must receive every single key routed to them.
-        let (b1, b2) = tokio::try_join!(
-            crate::common::collect(s1),
-            crate::common::collect(s2),
-        )?;
+        let (b1, b2) =
+            tokio::try_join!(crate::common::collect(s1), crate::common::collect(s2),)?;
         let mut actual_p1_p2: std::collections::HashSet<i64> =
             std::collections::HashSet::new();
         for batch in b1.into_iter().chain(b2) {
@@ -4410,6 +4409,171 @@ mod tests {
         }
         assert_eq!(actual_p1_p2, expected_p1_p2);
         assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_level_fused_topk_emission_exact_and_spill_fallback() -> Result<()> {
+        use crate::aggregates::AggregateTopK;
+        use arrow::array::Int32Array;
+        use datafusion_functions_aggregate::sum::sum_udaf;
+        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int64, false),
+            Field::new("k2", DataType::Int32, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        // 4 input partitions x 2 batches covering all 1000 distinct (k1, k2)
+        // groups so every group receives repeated contributions across batches
+        // and partitions (4 partial states per group at the final aggregate).
+        // Each partition contributes `(i + 1) + (2 * i) = 3 * i + 1` per group,
+        // giving a unique global sum of `4 * (3 * i + 1)`.
+        let mut partitions = Vec::new();
+        for _p in 0..4_i64 {
+            let k1_a: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000_i64));
+            let k2_a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1000_i32));
+            let v_a: ArrayRef =
+                Arc::new(Int64Array::from_iter_values((0..1000_i64).map(|i| i + 1)));
+
+            let k1_b: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000_i64));
+            let k2_b: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1000_i32));
+            let v_b: ArrayRef =
+                Arc::new(Int64Array::from_iter_values((0..1000_i64).map(|i| i * 2)));
+
+            partitions.push(vec![
+                RecordBatch::try_new(Arc::clone(&schema), vec![k1_a, k2_a, v_a])?,
+                RecordBatch::try_new(Arc::clone(&schema), vec![k1_b, k2_b, v_b])?,
+            ]);
+        }
+
+        let build_plan = |pool_bytes: usize| -> Result<(
+            Arc<AggregateExec>,
+            Arc<FairSpillPool>,
+            Arc<TaskContext>,
+        )> {
+            let input =
+                TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+            let partial_group_by = PhysicalGroupBy::new_single(vec![
+                (col("k1", &schema)?, "k1".to_string()),
+                (col("k2", &schema)?, "k2".to_string()),
+            ]);
+            let aggr_expr = vec![Arc::new(
+                AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("s")
+                    .build()?,
+            )];
+            let partial_agg = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                partial_group_by,
+                aggr_expr.clone(),
+                vec![None],
+                input,
+                Arc::clone(&schema),
+            )?);
+            let partial_schema = partial_agg.schema();
+            let repart = Arc::new(RepartitionExec::try_new(
+                partial_agg,
+                Partitioning::Hash(
+                    vec![col("k1", &partial_schema)?, col("k2", &partial_schema)?],
+                    4,
+                ),
+            )?);
+            let final_group_by = PhysicalGroupBy::new_single(vec![
+                (col("k1", &partial_schema)?, "k1".to_string()),
+                (col("k2", &partial_schema)?, "k2".to_string()),
+            ]);
+            let final_agg = Arc::new(
+                AggregateExec::try_new(
+                    AggregateMode::FinalPartitioned,
+                    final_group_by,
+                    aggr_expr,
+                    vec![None],
+                    repart,
+                    Arc::clone(&schema),
+                )?
+                .with_top_k_limit(Some(AggregateTopK {
+                    aggr_idx: 0,
+                    descending: true,
+                    nulls_first: false,
+                    limit: 5,
+                })),
+            );
+            let pool = Arc::new(FairSpillPool::new(pool_bytes));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool) as _)
+                .build_arc()?;
+            let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+            Ok((final_agg, pool, ctx))
+        };
+
+        // 1. In-memory path: each partition prunes to <= 5 rows; global top-5 is exact.
+        let (final_agg, pool, ctx) = build_plan(32 * 1024 * 1024)?;
+        let streams: Vec<_> = (0..4)
+            .map(|p| final_agg.execute(p, Arc::clone(&ctx)))
+            .collect::<Result<_>>()?;
+        let results = futures::future::try_join_all(
+            streams.into_iter().map(crate::common::collect),
+        )
+        .await?;
+        let mut all_pairs: Vec<(i64, i64)> = Vec::new();
+        for part_batches in results {
+            let part_rows: usize = part_batches.iter().map(RecordBatch::num_rows).sum();
+            assert!(
+                part_rows <= 5,
+                "expected fused Top-K to emit <= 5 rows per partition, got {part_rows}"
+            );
+            for b in part_batches {
+                let k1 = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let s = b.column(2).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    all_pairs.push((s.value(i), k1.value(i)));
+                }
+            }
+        }
+        all_pairs.sort_by(|a, b| b.cmp(a));
+        all_pairs.truncate(5);
+        let expected: Vec<(i64, i64)> = (995..1000_i64)
+            .rev()
+            .map(|i| (4 * (i * 3 + 1), i))
+            .collect();
+        assert_eq!(all_pairs, expected);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Tight memory pool forcing spill fallback: global top-5 must still be exact
+        //    and the final aggregate must actually spill and replay before Top-K.
+        let (final_agg_spill, pool_spill, ctx_spill) = build_plan(64 * 1024)?;
+        let streams: Vec<_> = (0..4)
+            .map(|p| final_agg_spill.execute(p, Arc::clone(&ctx_spill)))
+            .collect::<Result<_>>()?;
+        let results = futures::future::try_join_all(
+            streams.into_iter().map(crate::common::collect),
+        )
+        .await?;
+        let spill_count = final_agg_spill
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
+        assert!(
+            spill_count > 0,
+            "expected final aggregate to spill under tight memory pool, got spill_count={spill_count}"
+        );
+        let mut spill_pairs: Vec<(i64, i64)> = Vec::new();
+        for part_batches in results {
+            for b in part_batches {
+                let k1 = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let s = b.column(2).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    spill_pairs.push((s.value(i), k1.value(i)));
+                }
+            }
+        }
+        spill_pairs.sort_by(|a, b| b.cmp(a));
+        spill_pairs.truncate(5);
+        assert_eq!(spill_pairs, expected);
+        assert_eq!(pool_spill.reserved(), 0);
         Ok(())
     }
 }
