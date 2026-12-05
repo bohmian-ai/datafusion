@@ -216,6 +216,146 @@ pub fn hash_bytes_fast(bytes: &[u8], seed: u64) -> u64 {
     RandomState::with_seed(seed).hash_one(bytes)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn hash_bytes_batch_aesni(slices: &[&[u8]], seed: u64, out: &mut [u64]) {
+    for (slice, slot) in slices.iter().zip(out.iter_mut()) {
+        // SAFETY: This function requires `aes` and `sse2` CPU features.
+        *slot = unsafe { hash_bytes_aesni(slice, seed) };
+    }
+}
+
+/// Reusable, 100% safe **process-local** 64-bit byte-slice hasher that caches
+/// the runtime AES-NI CPU-feature check and derived seed once at construction.
+///
+/// On `x86_64` CPUs with `aes` + `sse2`, [`Self::hash_bytes`] and
+/// [`Self::hash_batch`] dispatch directly to the hardware AES-NI kernel with
+/// zero per-call atomic or `LazyLock` overhead. On all other CPUs, they fall
+/// back to `foldhash`.
+///
+/// Output matches [`hash_bytes_local`], [`hash_bytes_batch_local`],
+/// [`hash_bytes_fast`] (for `seed = random_state.hash_one(0u64)`), and
+/// [`create_local_hashes`] for single byte/string columns.
+///
+/// # Process-local only
+///
+/// Because the algorithm depends on host CPU features (AES-NI vs `foldhash`),
+/// hashes produced by this type are **not** portable across heterogeneous
+/// machines and must **not** be used for distributed partitioning
+/// (`RepartitionExec`), network exchanges, or persisted/mergeable sketches such
+/// as HyperLogLog. Use [`create_hashes`] when portable hashes are required.
+#[derive(Clone, Debug)]
+pub struct LocalByteHasher {
+    seed: u64,
+    fallback_state: RandomState,
+    #[cfg(target_arch = "x86_64")]
+    use_aesni: bool,
+}
+
+impl LocalByteHasher {
+    /// Creates a process-local byte hasher seeded from `random_state`.
+    ///
+    /// Checks host AES-NI support once and caches the result so subsequent
+    /// [`Self::hash_bytes`] calls incur no atomic synchronization overhead.
+    #[inline]
+    pub fn new(random_state: &RandomState) -> Self {
+        Self::with_seed(random_state.hash_one(0u64))
+    }
+
+    /// Creates a process-local byte hasher directly from a 64-bit `seed`.
+    #[inline]
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            seed,
+            fallback_state: RandomState::with_seed(seed),
+            #[cfg(target_arch = "x86_64")]
+            use_aesni: *HAS_AES_NI,
+        }
+    }
+
+    /// Hashes a single byte slice using the cached process-local kernel.
+    #[inline]
+    pub fn hash_bytes(&self, bytes: &[u8]) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if self.use_aesni {
+            // SAFETY: `self.use_aesni` is only `true` when `HAS_AES_NI`
+            // verified both `aes` and `sse2` CPU features.
+            return unsafe { hash_bytes_aesni(bytes, self.seed) };
+        }
+        self.fallback_state.hash_one(bytes)
+    }
+
+    /// Hashes every slice in `slices` into `out` in a single target-feature
+    /// dispatched loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slices.len() != out.len()`.
+    #[inline]
+    pub fn hash_batch(&self, slices: &[&[u8]], out: &mut [u64]) {
+        assert_eq!(
+            slices.len(),
+            out.len(),
+            "slices and out must have the same length"
+        );
+        #[cfg(target_arch = "x86_64")]
+        if self.use_aesni {
+            // SAFETY: `self.use_aesni` is only `true` when `HAS_AES_NI`
+            // verified both `aes` and `sse2` CPU features.
+            unsafe {
+                hash_bytes_batch_aesni(slices, self.seed, out);
+            }
+            return;
+        }
+        for (slice, slot) in slices.iter().zip(out.iter_mut()) {
+            *slot = self.fallback_state.hash_one(*slice);
+        }
+    }
+}
+
+/// Fast, 100% safe **process-local** 64-bit byte-slice hasher seeded from
+/// `random_state`, using runtime-dispatched AES-NI on `x86_64` and `foldhash`
+/// elsewhere.
+///
+/// For hot loops that hash many individual slices, construct a
+/// [`LocalByteHasher`] once to avoid re-checking `HAS_AES_NI` and re-deriving
+/// the seed on every call, or use [`hash_bytes_batch_local`] for slice batches.
+///
+/// # Process-local only
+///
+/// Hashes depend on host CPU features (AES-NI vs `foldhash`) and must **not**
+/// be used for distributed partitioning, network routing, or persisted
+/// sketches. Use [`create_hashes`] when portable hashes are required.
+#[inline]
+pub fn hash_bytes_local(bytes: &[u8], random_state: &RandomState) -> u64 {
+    hash_bytes_fast(bytes, random_state.hash_one(0u64))
+}
+
+/// Hashes a batch of byte slices into `out` using **process-local** hashing
+/// (checking AES-NI once per batch and hashing all slices in a tight
+/// `#[target_feature(enable = "aes,sse2")]` loop on supported `x86_64` CPUs).
+///
+/// Produces identical hashes to calling [`hash_bytes_local`] or
+/// [`LocalByteHasher::hash_bytes`] on each slice individually.
+///
+/// # Process-local only
+///
+/// Hashes depend on host CPU features (AES-NI vs `foldhash`) and must **not**
+/// be used for distributed partitioning, network routing, or persisted
+/// sketches. Use [`create_hashes`] when portable hashes are required.
+///
+/// # Panics
+///
+/// Panics if `slices.len() != out.len()`.
+#[inline]
+pub fn hash_bytes_batch_local(
+    slices: &[&[u8]],
+    random_state: &RandomState,
+    out: &mut [u64],
+) {
+    LocalByteHasher::new(random_state).hash_batch(slices, out);
+}
+
 /// Maximum size for the thread-local hash buffer before truncation (4MB = 524,288 u64 elements).
 /// The goal of this is to avoid unbounded memory growth that would appear as a memory leak.
 /// We allow temporary allocations beyond this size, but after use the buffer is truncated
@@ -3455,5 +3595,86 @@ mod tests {
             assert!((10..=85).contains(&lo), "low-byte bucket {b} skewed: {lo}");
             assert!((10..=85).contains(&hi), "high-byte bucket {b} skewed: {hi}");
         }
+    }
+
+    #[test]
+    fn test_local_byte_hasher_single_batch_and_unaligned_parity() {
+        let rs = RandomState::with_seed(42);
+        let rs_other = RandomState::with_seed(99);
+        let seed = rs.hash_one(0u64);
+        let hasher = LocalByteHasher::new(&rs);
+        let hasher_by_seed = LocalByteHasher::with_seed(seed);
+
+        // Cover empty, short (<16B), exact 16B/32B/64B boundaries, tails, and long buffers.
+        let owned: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0],
+            b"a".to_vec(),
+            b"abc".to_vec(),
+            b"abc\0".to_vec(),
+            (0u8..15).collect(),
+            (0u8..16).collect(),
+            (0u8..17).collect(),
+            (0u8..31).collect(),
+            (0u8..32).collect(),
+            (0u8..63).collect(),
+            (0u8..64).collect(),
+            (0u8..65).collect(),
+            (0u8..128).collect(),
+            (0..1024usize).map(|i| (i * 31) as u8).collect(),
+        ];
+
+        // Unaligned sub-slices at offsets 1..16 must match aligned copies identically.
+        let padded: Vec<u8> = (0..256usize).map(|i| (i * 17 + 3) as u8).collect();
+        for offset in 1..16usize {
+            for len in [0usize, 1, 7, 15, 16, 17, 63, 64, 65, 129] {
+                let unaligned = &padded[offset..offset + len];
+                let aligned = unaligned.to_vec();
+                let h_unaligned = hasher.hash_bytes(unaligned);
+                let h_aligned = hasher.hash_bytes(&aligned);
+                assert_eq!(h_unaligned, h_aligned);
+                assert_eq!(h_unaligned, hash_bytes_local(unaligned, &rs));
+                assert_eq!(h_unaligned, hasher_by_seed.hash_bytes(unaligned));
+            }
+        }
+
+        // Batch parity against single-slice helpers and `hash_bytes_fast`.
+        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let mut batch_out = vec![0u64; slices.len()];
+        let mut hasher_batch_out = vec![0u64; slices.len()];
+        hash_bytes_batch_local(&slices, &rs, &mut batch_out);
+        hasher.hash_batch(&slices, &mut hasher_batch_out);
+        assert_eq!(batch_out, hasher_batch_out);
+
+        for (i, &slice) in slices.iter().enumerate() {
+            let expected = hash_bytes_fast(slice, seed);
+            assert_eq!(batch_out[i], expected);
+            assert_eq!(hash_bytes_local(slice, &rs), expected);
+            assert_eq!(hasher.hash_bytes(slice), expected);
+            // Determinism on repeat call.
+            assert_eq!(hasher.hash_bytes(slice), expected);
+        }
+
+        // Empty batch is a valid no-op.
+        let mut empty_out = [];
+        hash_bytes_batch_local(&[], &rs, &mut empty_out);
+
+        // Distinct seeds produce distinct hashes.
+        assert_ne!(
+            hash_bytes_local(b"clickbench-url-key", &rs),
+            hash_bytes_local(b"clickbench-url-key", &rs_other),
+        );
+        // Trailing zero bytes are distinguished.
+        assert_ne!(hasher.hash_bytes(b""), hasher.hash_bytes(b"\0"));
+        assert_ne!(hasher.hash_bytes(b"abc"), hasher.hash_bytes(b"abc\0"));
+    }
+
+    #[test]
+    #[should_panic(expected = "slices and out must have the same length")]
+    fn test_hash_bytes_batch_local_panics_on_length_mismatch() {
+        let rs = RandomState::with_seed(0);
+        let slices: &[&[u8]] = &[b"a", b"b"];
+        let mut out = [0u64; 1];
+        hash_bytes_batch_local(slices, &rs, &mut out);
     }
 }

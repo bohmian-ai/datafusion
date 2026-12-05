@@ -150,8 +150,32 @@ fn prefetch_read<T>(ptr: *const T) {
     unsafe {
         std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm pldl1keep` is a non-faulting architectural cache hint that
+    // does not modify architectural registers, flags, or stack memory.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = ptr;
+}
+
+/// Issues a non-blocking L1 read prefetch hint for `slice[idx]` when `idx` is
+/// in bounds; out-of-bounds indices are ignored as a no-op.
+///
+/// This is a 100% safe wrapper over architectural cache-prefetch hints
+/// (`_mm_prefetch` on `x86_64`, `prfm pldl1keep` on `aarch64`) for callers
+/// using `#![forbid(unsafe_code)]` in AMAC software-pipelined batch loops.
+#[inline]
+pub fn prefetch_slice_element<T>(slice: &[T], idx: usize) {
+    if idx < slice.len() {
+        // SAFETY: `idx < slice.len()`, so `slice.as_ptr().add(idx)` is in bounds.
+        prefetch_read(unsafe { slice.as_ptr().add(idx) });
+    }
 }
 
 /// Lookahead distance (in rows) for AMAC software-pipelined prefetching of
@@ -276,8 +300,8 @@ const fn h2_tag(hash: u64) -> u8 {
 ///   occupied slot.
 /// - Load factor is strictly bounded to `<= 75%` (`growth_limit = cap - cap / 4`)
 ///   with triangular 16-byte group probing.
-#[derive(Debug)]
-struct FlatTagTable<T: Copy + Default> {
+#[derive(Debug, Clone)]
+pub struct FlatTagTable<T: Copy + Default> {
     ctrl: Vec<u8>,
     slots: Vec<T>,
     len: usize,
@@ -285,9 +309,15 @@ struct FlatTagTable<T: Copy + Default> {
     growth_limit: usize,
 }
 
+impl<T: Copy + Default> Default for FlatTagTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Copy + Default> FlatTagTable<T> {
     /// Creates an empty table with zero heap allocation.
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             ctrl: Vec::new(),
             slots: Vec::new(),
@@ -299,7 +329,7 @@ impl<T: Copy + Default> FlatTagTable<T> {
 
     /// Creates a table pre-allocated to hold at least `min_entries` without
     /// resizing (`0` performs no heap allocation).
-    fn with_capacity(min_entries: usize) -> Self {
+    pub fn with_capacity(min_entries: usize) -> Self {
         if min_entries == 0 {
             return Self::new();
         }
@@ -314,18 +344,29 @@ impl<T: Copy + Default> FlatTagTable<T> {
         }
     }
 
+    /// Returns the number of occupied entries currently stored in the table.
     #[inline]
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
+    /// Returns `true` if the table contains no entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the maximum number of entries the table can hold without
+    /// growing (75% of the allocated slot count).
+    #[inline]
+    pub fn capacity(&self) -> usize {
         self.growth_limit
     }
 
+    /// Returns the heap allocation size in bytes for the `ctrl` and `slots`
+    /// buffers.
     #[inline]
-    fn allocation_size(&self) -> usize {
+    pub fn allocation_size(&self) -> usize {
         self.ctrl.allocated_size() + self.slots.allocated_size()
     }
 
@@ -344,9 +385,9 @@ impl<T: Copy + Default> FlatTagTable<T> {
     }
 
     /// Removes all entries while preserving allocated `ctrl` and `slots`
-    /// capacity.
+    /// capacity for cache-resident reuse.
     #[inline]
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         if !self.ctrl.is_empty() {
             self.ctrl.fill(0);
         }
@@ -356,7 +397,7 @@ impl<T: Copy + Default> FlatTagTable<T> {
     /// Prefetches both the tag group (`ctrl[idx]`) and entry (`slots[idx]`) for
     /// `hash` into L1 cache.
     #[inline]
-    fn prefetch(&self, hash: u64) {
+    pub fn prefetch(&self, hash: u64) {
         if !self.slots.is_empty() {
             let idx = (hash as usize) & self.mask;
             // SAFETY: `idx <= self.mask < self.slots.len() < self.ctrl.len()`.
@@ -367,9 +408,10 @@ impl<T: Copy + Default> FlatTagTable<T> {
         }
     }
 
-    /// Searches for an occupied slot matching `hash` and `eq`.
+    /// Searches for an occupied slot matching `hash` and `eq`, returning its
+    /// slot index when found.
     #[inline]
-    fn find(&self, hash: u64, mut eq: impl FnMut(&T) -> bool) -> Option<&T> {
+    fn find_index(&self, hash: u64, mut eq: impl FnMut(&T) -> bool) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
@@ -386,9 +428,8 @@ impl<T: Copy + Default> FlatTagTable<T> {
                 matches &= matches - 1;
                 let idx = (pos + bit) & mask;
                 // SAFETY: `idx <= mask < self.slots.len()`.
-                let slot = unsafe { self.slots.get_unchecked(idx) };
-                if eq(slot) {
-                    return Some(slot);
+                if eq(unsafe { self.slots.get_unchecked(idx) }) {
+                    return Some(idx);
                 }
             }
             if group.match_empty() != 0 {
@@ -397,6 +438,101 @@ impl<T: Copy + Default> FlatTagTable<T> {
             stride += GROUP_WIDTH;
             pos = (pos + stride) & mask;
         }
+    }
+
+    /// Searches for an occupied slot matching `hash` and `eq`.
+    #[inline]
+    pub fn find(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&T> {
+        let idx = self.find_index(hash, eq)?;
+        // SAFETY: `idx` was returned by `find_index`, so `idx < self.slots.len()`.
+        Some(unsafe { self.slots.get_unchecked(idx) })
+    }
+
+    /// Searches for an occupied slot matching `hash` and `eq`, returning a
+    /// mutable reference to the stored entry.
+    ///
+    /// Mutating the returned entry must preserve its hash and equality
+    /// identity; changing either is a logic error (not memory unsafety) that
+    /// may cause subsequent lookups to miss or insert duplicate entries.
+    #[inline]
+    pub fn find_mut(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&mut T> {
+        let idx = self.find_index(hash, eq)?;
+        // SAFETY: `idx` was returned by `find_index`, so `idx < self.slots.len()`.
+        Some(unsafe { self.slots.get_unchecked_mut(idx) })
+    }
+
+    /// Probes once for an entry matching `hash` and `eq`, inserting
+    /// `make_entry()` into the discovered vacant slot if absent.
+    ///
+    /// Returns `(slot, inserted)` where `inserted` is `false` on a hit and
+    /// `true` when a new entry was inserted. When the table has spare capacity
+    /// (`len < capacity`), both hits and misses complete in a single probe pass
+    /// with zero double-probing. When at the capacity boundary, existing
+    /// entries are still found without growing; only a miss triggers a rehash
+    /// using `hash_of`.
+    ///
+    /// `hash_of` must reproduce the insertion hash for every stored entry, and
+    /// mutating the returned entry must preserve its hash and equality
+    /// identity; violating either invariant is a logic error (not memory
+    /// unsafety) that may cause subsequent lookups to miss or insert
+    /// duplicates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing the table overflows `usize` capacity.
+    #[inline]
+    pub fn get_or_insert_with(
+        &mut self,
+        hash: u64,
+        mut eq: impl FnMut(&T) -> bool,
+        hash_of: impl Fn(&T) -> u64,
+        make_entry: impl FnOnce() -> T,
+    ) -> (&mut T, bool) {
+        if self.len < self.growth_limit {
+            let tag = h2_tag(hash);
+            let mask = self.mask;
+            let mut pos = (hash as usize) & mask;
+            let mut stride = 0usize;
+            loop {
+                // SAFETY: `pos <= mask < cap` and `ctrl.len() == cap + GROUP_WIDTH`.
+                let group = unsafe { CtrlGroup::load(self.ctrl.as_ptr().add(pos)) };
+                let mut matches = group.match_byte(tag);
+                while matches != 0 {
+                    let bit = matches.trailing_zeros() as usize;
+                    matches &= matches - 1;
+                    let idx = (pos + bit) & mask;
+                    // SAFETY: `idx <= mask < self.slots.len()`.
+                    if eq(unsafe { self.slots.get_unchecked(idx) }) {
+                        // SAFETY: `idx <= mask < self.slots.len()`.
+                        return (unsafe { self.slots.get_unchecked_mut(idx) }, false);
+                    }
+                }
+                let empty = group.match_empty();
+                if empty != 0 {
+                    let idx = (pos + empty.trailing_zeros() as usize) & mask;
+                    let entry = make_entry();
+                    self.set_ctrl(idx, tag);
+                    // SAFETY: `idx <= mask < self.slots.len()`.
+                    let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+                    *slot = entry;
+                    self.len += 1;
+                    return (slot, true);
+                }
+                stride += GROUP_WIDTH;
+                pos = (pos + stride) & mask;
+            }
+        }
+
+        if let Some(idx) = self.find_index(hash, eq) {
+            // SAFETY: `idx` was returned by `find_index`, so `idx < self.slots.len()`.
+            return (unsafe { self.slots.get_unchecked_mut(idx) }, false);
+        }
+
+        self.grow(hash_of);
+        let entry = make_entry();
+        let idx = self.insert_unique_after_grow(hash, entry);
+        // SAFETY: `idx` was just written in `insert_unique_after_grow`, so `idx < self.slots.len()`.
+        (unsafe { self.slots.get_unchecked_mut(idx) }, true)
     }
 
     /// Probes for `hash` and `eq`, returning `Ok(slot)` on hit or
@@ -455,12 +591,11 @@ impl<T: Copy + Default> FlatTagTable<T> {
         self.len += 1;
     }
 
-    /// Inserts a unique entry, growing the table first if at `growth_limit`.
+    /// Inserts `entry` into a table guaranteed to have spare capacity
+    /// (`self.len < self.growth_limit`), returning the inserted slot index.
     #[inline]
-    fn insert_unique(&mut self, hash: u64, entry: T, hasher: impl Fn(&T) -> u64) {
-        if self.len >= self.growth_limit {
-            self.grow(hasher);
-        }
+    fn insert_unique_after_grow(&mut self, hash: u64, entry: T) -> usize {
+        debug_assert!(self.len < self.growth_limit);
         let tag = h2_tag(hash);
         let mask = self.mask;
         let mut pos = (hash as usize) & mask;
@@ -477,11 +612,29 @@ impl<T: Copy + Default> FlatTagTable<T> {
                     *self.slots.get_unchecked_mut(idx) = entry;
                 }
                 self.len += 1;
-                return;
+                return idx;
             }
             stride += GROUP_WIDTH;
             pos = (pos + stride) & mask;
         }
+    }
+
+    /// Inserts a unique entry, growing the table first if at `capacity()`.
+    ///
+    /// `hash_of` must reproduce the insertion hash for every stored entry so
+    /// rehashes place entries at their expected probe positions; violating this
+    /// invariant is a logic error (not memory unsafety) that may cause
+    /// subsequent lookups to miss.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing the table overflows `usize` capacity.
+    #[inline]
+    pub fn insert_unique(&mut self, hash: u64, entry: T, hash_of: impl Fn(&T) -> u64) {
+        if self.len >= self.growth_limit {
+            self.grow(hash_of);
+        }
+        self.insert_unique_after_grow(hash, entry);
     }
 
     /// Doubles the table capacity (or initializes to 16 slots) and rehashes all
@@ -534,8 +687,24 @@ impl<T: Copy + Default> FlatTagTable<T> {
     }
 
     /// Visits every occupied entry in the table.
-    fn for_each(&self, mut f: impl FnMut(&T)) {
+    pub fn for_each(&self, mut f: impl FnMut(&T)) {
         for (&c, slot) in self.ctrl[..self.slots.len()].iter().zip(self.slots.iter()) {
+            if c != 0 {
+                f(slot);
+            }
+        }
+    }
+
+    /// Visits every occupied entry in the table mutably.
+    ///
+    /// Mutating an entry must preserve its hash and equality identity; changing
+    /// either is a logic error (not memory unsafety) that may cause subsequent
+    /// lookups to miss or insert duplicate entries.
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        for (&c, slot) in self.ctrl[..self.slots.len()]
+            .iter()
+            .zip(self.slots.iter_mut())
+        {
             if c != 0 {
                 f(slot);
             }
@@ -2150,8 +2319,181 @@ mod tests {
         let alloc_before = table.allocation_size();
         table.clear();
         assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
         assert_eq!(table.allocation_size(), alloc_before);
         assert!(table.ctrl.iter().all(|&b| b == 0));
         assert!(table.find(base_hash, |e| e.1 == 0).is_none());
+    }
+
+    #[test]
+    fn flat_tag_table_get_or_insert_with_and_find_mut() {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        struct Entry {
+            hash: u64,
+            key: u32,
+            count: u64,
+        }
+
+        let hash_key = |k: u32| -> u64 {
+            (k as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(17)
+        };
+
+        let mut table: FlatTagTable<Entry> = FlatTagTable::default();
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.capacity(), 0);
+        assert_eq!(table.allocation_size(), 0);
+        // Safe no-op on empty table.
+        table.prefetch(hash_key(0));
+        assert!(table.find(hash_key(0), |e| e.key == 0).is_none());
+        assert!(table.find_mut(hash_key(0), |e| e.key == 0).is_none());
+
+        // Fill up to exact initial capacity (12 entries for 16 slots).
+        for k in 0..12u32 {
+            let h = hash_key(k);
+            let (slot, inserted) = table.get_or_insert_with(
+                h,
+                |e| e.key == k,
+                |e| e.hash,
+                || Entry {
+                    hash: h,
+                    key: k,
+                    count: 1,
+                },
+            );
+            assert!(inserted);
+            assert_eq!(slot.key, k);
+            assert_eq!(slot.count, 1);
+        }
+        assert_eq!(table.len(), 12);
+        assert_eq!(table.capacity(), 12);
+        let alloc_at_cap = table.allocation_size();
+        assert!(alloc_at_cap > 0);
+
+        // Hitting an existing key at the exact capacity boundary must NOT grow
+        // and must NOT invoke `make_entry`.
+        for k in 0..12u32 {
+            let h = hash_key(k);
+            table.prefetch(h);
+            let (slot, inserted) = table.get_or_insert_with(
+                h,
+                |e| e.key == k,
+                |e| e.hash,
+                || panic!("make_entry must not be called on hit"),
+            );
+            assert!(!inserted);
+            slot.count += 10;
+        }
+        assert_eq!(table.capacity(), 12);
+        assert_eq!(table.allocation_size(), alloc_at_cap);
+
+        // Missing at the exact capacity boundary triggers grow + rehash + insert.
+        for k in 12..100u32 {
+            let h = hash_key(k);
+            let (slot, inserted) = table.get_or_insert_with(
+                h,
+                |e| e.key == k,
+                |e| e.hash,
+                || Entry {
+                    hash: h,
+                    key: k,
+                    count: 1,
+                },
+            );
+            assert!(inserted);
+            assert_eq!(slot.key, k);
+        }
+        assert_eq!(table.len(), 100);
+        assert!(table.capacity() >= 100);
+
+        // Verify `find_mut` mutates in place and `for_each` / `for_each_mut`
+        // visit every occupied entry.
+        let h5 = hash_key(5);
+        let found = table.find_mut(h5, |e| e.key == 5).unwrap();
+        assert_eq!(found.count, 11);
+        found.count = 99;
+        assert_eq!(table.find(h5, |e| e.key == 5).unwrap().count, 99);
+
+        let mut visited = 0usize;
+        table.for_each_mut(|e| {
+            e.count += 1;
+            visited += 1;
+        });
+        assert_eq!(visited, 100);
+
+        let mut total_count = 0u64;
+        table.for_each(|e| total_count += e.count);
+        // Keys 0..12 had count 11 (except key 5 had 99), keys 12..100 had count 1; all +1.
+        let expected_sum: u64 = (11 * 11 + 99 + 88) + 100;
+        assert_eq!(total_count, expected_sum);
+
+        // Clear preserves capacity and allows reuse without reallocating.
+        let cap_before = table.capacity();
+        let alloc_before = table.allocation_size();
+        table.clear();
+        assert!(table.is_empty());
+        assert_eq!(table.capacity(), cap_before);
+        assert_eq!(table.allocation_size(), alloc_before);
+
+        for k in 0..50u32 {
+            let h = hash_key(k);
+            let (_, inserted) = table.get_or_insert_with(
+                h,
+                |e| e.key == k,
+                |e| e.hash,
+                || Entry {
+                    hash: h,
+                    key: k,
+                    count: 7,
+                },
+            );
+            assert!(inserted);
+        }
+        assert_eq!(table.len(), 50);
+        assert_eq!(table.capacity(), cap_before);
+        assert_eq!(table.allocation_size(), alloc_before);
+    }
+
+    #[test]
+    fn flat_tag_table_get_or_insert_with_full_collisions() {
+        let mut table: FlatTagTable<(u64, usize)> = FlatTagTable::new();
+        let colliding_hash = 0xCAFE_BABE_DEAD_BEEFu64;
+        for i in 0..200usize {
+            let (slot, inserted) = table.get_or_insert_with(
+                colliding_hash,
+                |e| e.1 == i,
+                |e| e.0,
+                || (colliding_hash, i),
+            );
+            assert!(inserted);
+            assert_eq!(*slot, (colliding_hash, i));
+        }
+        assert_eq!(table.len(), 200);
+        for i in 0..200usize {
+            let (slot, inserted) = table.get_or_insert_with(
+                colliding_hash,
+                |e| e.1 == i,
+                |e| e.0,
+                || panic!("unexpected miss for colliding key {i}"),
+            );
+            assert!(!inserted);
+            assert_eq!(*slot, (colliding_hash, i));
+        }
+    }
+
+    #[test]
+    fn prefetch_slice_element_bounds_safe() {
+        let empty: &[u64] = &[];
+        prefetch_slice_element(empty, 0);
+        prefetch_slice_element(empty, usize::MAX);
+
+        let data: Vec<u64> = (0..32).collect();
+        for i in 0..data.len() {
+            prefetch_slice_element(&data, i);
+        }
+        prefetch_slice_element(&data, data.len());
+        prefetch_slice_element(&data, usize::MAX);
     }
 }
