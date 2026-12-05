@@ -775,4 +775,39 @@ mod tests {
         assert_eq!(format!("{optimized}"), format!("{plan}"));
         Ok(())
     }
+
+    #[test]
+    fn test_fold_q29_ninety_sums_collapse_to_sum_and_count() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("ResolutionWidth", DataType::Int16, true)]);
+        let scan = table_scan(Some("hits"), &schema, None)?;
+        let width_col = col("\"ResolutionWidth\"");
+        let mut aggrs = Vec::with_capacity(90);
+        aggrs.push(sum(width_col.clone()));
+        for c in 1i64..=89 {
+            aggrs.push(sum(
+                Expr::Cast(Cast::new(Box::new(width_col.clone()), DataType::Int64))
+                    + lit(c),
+            ));
+        }
+        let plan = scan.aggregate(Vec::<Expr>::new(), aggrs)?.build()?;
+
+        let orig_schema = Arc::clone(plan.schema());
+        let optimized = apply_rule(plan)?;
+        assert_eq!(optimized.schema().as_ref(), orig_schema.as_ref());
+
+        let LogicalPlan::Projection(proj) = &optimized else {
+            panic!("expected Projection above Aggregate, got:\n{optimized}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection");
+        };
+        assert_eq!(
+            agg.aggr_expr.len(),
+            2,
+            "90 Q29 SUM expressions must collapse to 1 SUM + 1 COUNT, got {}",
+            agg.aggr_expr.len()
+        );
+        assert_eq!(proj.expr.len(), 90);
+        Ok(())
+    }
 }

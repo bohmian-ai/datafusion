@@ -10,8 +10,9 @@ use crate::{OptimizerConfig, OptimizerRule};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion_common::{Column, Result};
-use datafusion_common::tree_node::Transformed;
+use arrow::datatypes::DataType;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::{Aggregate, Expr, LogicalPlan, Projection, Volatility};
 
 /// Optimizer rule that removes constant expressions from `GROUP BY` clause
@@ -48,17 +49,19 @@ impl OptimizerRule for EliminateGroupByConstant {
                 // aggregate so `GROUP BY const_col, real_col` can also be
                 // reduced to `GROUP BY real_col`.
                 let empty_columns: HashSet<&Column> = HashSet::new();
+                let input_schema = aggregate.input.schema();
                 let projected_constants: HashMap<Column, Expr> =
                     if let LogicalPlan::Projection(proj) = aggregate.input.as_ref() {
                         proj.expr
                             .iter()
                             .enumerate()
                             .filter_map(|(i, expr)| {
-                                let mut unwrapped = expr;
-                                while let Expr::Alias(alias) = unwrapped {
-                                    unwrapped = alias.expr.as_ref();
-                                }
-                                if is_deterministic_of(unwrapped, &empty_columns) {
+                                let unwrapped = unwrap_aliases(expr);
+                                if is_deterministic_of(
+                                    unwrapped,
+                                    &empty_columns,
+                                    proj.input.schema(),
+                                ) {
                                     let (qualifier, field) =
                                         proj.schema.qualified_field(i);
                                     Some((
@@ -74,8 +77,8 @@ impl OptimizerRule for EliminateGroupByConstant {
                         HashMap::new()
                     };
 
-                // Collect non-constant bare column references in GROUP BY
-                let group_by_columns: HashSet<&Column> = aggregate
+                // Collect non-constant bare column references in GROUP BY.
+                let mut group_by_columns: HashSet<&Column> = aggregate
                     .group_expr
                     .iter()
                     .filter_map(|expr| match expr {
@@ -86,12 +89,99 @@ impl OptimizerRule for EliminateGroupByConstant {
                     })
                     .collect();
 
+                // Also detect functional dependencies projected directly below
+                // the aggregate (e.g. `Projection(a, a - 1 AS a1)` followed by
+                // `GROUP BY a, a1`), rewriting them in terms of the preserved
+                // bare GROUP BY columns.
+                let projected_functional_deps: HashMap<Column, Expr> =
+                    if let LogicalPlan::Projection(proj) = aggregate.input.as_ref() {
+                        let proj_input_schema = proj.input.schema();
+                        // Map each bare source column that is passed through into
+                        // `group_by_columns` to its projected output column name.
+                        let mut src_to_group_col: HashMap<&Column, Column> =
+                            HashMap::new();
+                        for (i, expr) in proj.expr.iter().enumerate() {
+                            if let Expr::Column(src_col) = unwrap_aliases(expr) {
+                                let (qualifier, field) = proj.schema.qualified_field(i);
+                                let out_col = Column::from((qualifier, field));
+                                if group_by_columns.contains(&out_col) {
+                                    src_to_group_col.entry(src_col).or_insert(out_col);
+                                }
+                            }
+                        }
+                        if src_to_group_col.is_empty() {
+                            HashMap::new()
+                        } else {
+                            let src_keys: HashSet<&Column> =
+                                src_to_group_col.keys().copied().collect();
+                            proj.expr
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, expr)| {
+                                    let unwrapped = unwrap_aliases(expr);
+                                    if matches!(unwrapped, Expr::Column(_)) {
+                                        return None;
+                                    }
+                                    let (qualifier, field) =
+                                        proj.schema.qualified_field(i);
+                                    let out_col = Column::from((qualifier, field));
+                                    if !group_by_columns.contains(&out_col)
+                                        || !is_deterministic_of(
+                                            unwrapped,
+                                            &src_keys,
+                                            proj_input_schema,
+                                        )
+                                    {
+                                        return None;
+                                    }
+                                    let rewritten = unwrapped
+                                        .clone()
+                                        .transform_up(|node| match node {
+                                            Expr::Column(c) => {
+                                                if let Some(mapped) =
+                                                    src_to_group_col.get(&c)
+                                                {
+                                                    Ok(Transformed::yes(Expr::Column(
+                                                        mapped.clone(),
+                                                    )))
+                                                } else {
+                                                    Ok(Transformed::no(Expr::Column(c)))
+                                                }
+                                            }
+                                            other => Ok(Transformed::no(other)),
+                                        })
+                                        .ok()?
+                                        .data;
+                                    Some((out_col, rewritten))
+                                })
+                                .collect()
+                        }
+                    } else {
+                        HashMap::new()
+                    };
+
+                // Columns eliminated via `projected_functional_deps` will not be
+                // present in the simplified aggregate's output, so do not allow
+                // other GROUP BY expressions to depend on them.
+                if !projected_functional_deps.is_empty() {
+                    group_by_columns
+                        .retain(|c| !projected_functional_deps.contains_key(*c));
+                }
+
                 let replacement_exprs: Vec<Option<Expr>> = aggregate
                     .group_expr
                     .iter()
                     .map(|expr| match expr {
-                        Expr::Column(c) => projected_constants.get(c).cloned(),
-                        _ if is_redundant_group_expr(expr, &group_by_columns) => {
+                        Expr::Column(c) => projected_constants
+                            .get(c)
+                            .or_else(|| projected_functional_deps.get(c))
+                            .cloned(),
+                        _ if is_redundant_group_expr(
+                            expr,
+                            &group_by_columns,
+                            input_schema,
+                        ) =>
+                        {
                             Some(expr.clone())
                         }
                         _ => None,
@@ -176,34 +266,72 @@ impl OptimizerRule for EliminateGroupByConstant {
     }
 }
 
+/// Strips any outer [`Expr::Alias`] wrappers from `expr`.
+fn unwrap_aliases(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = alias.expr.as_ref();
+    }
+    expr
+}
+
+/// Returns `true` if `dt` has exact value equality where equal `GROUP BY` keys
+/// cannot produce distinct results under a deterministic function.
+///
+/// Floating-point types are excluded because `-0.0` and `+0.0` compare equal
+/// in SQL `GROUP BY` yet can diverge under deterministic operations such as
+/// `1.0 / x` (`-inf` vs `+inf`).
+fn is_exact_grouping_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => false,
+        DataType::Dictionary(_, value_type) => is_exact_grouping_type(value_type),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => is_exact_grouping_type(f.data_type()),
+        DataType::Struct(fields) => {
+            fields.iter().all(|f| is_exact_grouping_type(f.data_type()))
+        }
+        _ => true,
+    }
+}
+
 /// Checks if a GROUP BY expression is redundant (can be removed without
 /// changing grouping semantics). An expression is redundant if it is a
-/// deterministic function of constants and columns already present as bare
-/// column references in the GROUP BY.
+/// deterministic function of constants and exact-equality columns already
+/// present as bare column references in the GROUP BY.
 fn is_redundant_group_expr(
     expr: &Expr,
     group_by_columns: &HashSet<&Column>,
+    input_schema: &DFSchema,
 ) -> bool {
     // Bare column references are never redundant - they define the grouping
     if matches!(expr, Expr::Column(_)) {
         return false;
     }
-    is_deterministic_of(expr, group_by_columns)
+    is_deterministic_of(expr, group_by_columns, input_schema)
 }
 
 /// Returns true if `expr` is a deterministic expression whose only column
-/// references are contained in `known_columns`.
+/// references are contained in `known_columns` and have exact grouping types.
 fn is_deterministic_of(
     expr: &Expr,
     known_columns: &HashSet<&Column>,
+    input_schema: &DFSchema,
 ) -> bool {
     match expr {
-        Expr::Alias(e) => is_deterministic_of(&e.expr, known_columns),
-        Expr::Column(c) => known_columns.contains(c),
+        Expr::Alias(e) => is_deterministic_of(&e.expr, known_columns, input_schema),
+        Expr::Column(c) => {
+            known_columns.contains(c)
+                && input_schema
+                    .field_with_name(c.relation.as_ref(), &c.name)
+                    .is_ok_and(|f| is_exact_grouping_type(f.data_type()))
+        }
         Expr::Literal(_, _) => true,
         Expr::BinaryExpr(e) => {
-            is_deterministic_of(&e.left, known_columns)
-                && is_deterministic_of(&e.right, known_columns)
+            is_deterministic_of(&e.left, known_columns, input_schema)
+                && is_deterministic_of(&e.right, known_columns, input_schema)
         }
         Expr::ScalarFunction(e) => {
             matches!(
@@ -212,11 +340,33 @@ fn is_deterministic_of(
             ) && e
                 .args
                 .iter()
-                .all(|arg| is_deterministic_of(arg, known_columns))
+                .all(|arg| is_deterministic_of(arg, known_columns, input_schema))
         }
-        Expr::Cast(e) => is_deterministic_of(&e.expr, known_columns),
-        Expr::TryCast(e) => is_deterministic_of(&e.expr, known_columns),
-        Expr::Negative(e) => is_deterministic_of(e, known_columns),
+        Expr::Cast(e) => is_deterministic_of(&e.expr, known_columns, input_schema),
+        Expr::TryCast(e) => is_deterministic_of(&e.expr, known_columns, input_schema),
+        Expr::Negative(e)
+        | Expr::Not(e)
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsNotUnknown(e) => is_deterministic_of(e, known_columns, input_schema),
+        Expr::Case(case) => {
+            case.expr
+                .as_ref()
+                .is_none_or(|e| is_deterministic_of(e, known_columns, input_schema))
+                && case.when_then_expr.iter().all(|(w, t)| {
+                    is_deterministic_of(w, known_columns, input_schema)
+                        && is_deterministic_of(t, known_columns, input_schema)
+                })
+                && case
+                    .else_expr
+                    .as_ref()
+                    .is_none_or(|e| is_deterministic_of(e, known_columns, input_schema))
+        }
         _ => false,
     }
 }
@@ -547,6 +697,150 @@ mod tests {
             )?;
             assert_eq!(optimized, plan);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_eliminate_q35_cast_arithmetic_group_by() -> Result<()> {
+        use arrow::datatypes::{Field, Schema};
+        use datafusion_expr::{Cast, logical_plan::table_scan};
+
+        // ClickBench Q35 shape: ClientIP (Int32), ClientIP - 1, ClientIP - 2, ClientIP - 3
+        let schema = Schema::new(vec![Field::new("ClientIP", DataType::Int32, false)]);
+        let client_ip = col("\"ClientIP\"");
+        let ip_i64 = Expr::Cast(Cast::new(Box::new(client_ip.clone()), DataType::Int64));
+        let plan = table_scan(Some("hits"), &schema, None)?
+            .aggregate(
+                vec![
+                    client_ip,
+                    ip_i64.clone() - lit(1i64),
+                    ip_i64.clone() - lit(2i64),
+                    ip_i64 - lit(3i64),
+                ],
+                vec![count(lit(1i64))],
+            )?
+            .build()?;
+
+        let expected_schema = Arc::clone(plan.schema());
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized = crate::Optimizer::with_rules(rules).optimize(
+            plan,
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized.schema().as_arrow(), expected_schema.as_arrow());
+        let LogicalPlan::Projection(proj) = &optimized else {
+            panic!("expected Projection above Aggregate, got:\n{optimized}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection, got:\n{optimized}");
+        };
+        assert_eq!(
+            agg.group_expr.len(),
+            1,
+            "Q35 should collapse 4 GROUP BY keys to 1 (ClientIP), got:\n{optimized}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_eliminate_projected_functional_dependency_group_key() -> Result<()> {
+        let scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(scan)
+            .project(vec![
+                col("a").alias("ip"),
+                (col("a") - lit(1u32)).alias("ip1"),
+                (col("a") - lit(2u32)).alias("ip2"),
+                col("c"),
+            ])?
+            .aggregate(vec![col("ip"), col("ip1"), col("ip2")], vec![count(col("c"))])?
+            .build()?;
+
+        let expected_schema = Arc::clone(plan.schema());
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized = crate::Optimizer::with_rules(rules).optimize(
+            plan,
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized.schema().as_arrow(), expected_schema.as_arrow());
+        let LogicalPlan::Projection(proj) = &optimized else {
+            panic!("expected Projection above Aggregate, got:\n{optimized}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection, got:\n{optimized}");
+        };
+        assert_eq!(agg.group_expr.len(), 1);
+        assert_eq!(agg.group_expr[0], col("ip"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_eliminate_float_functional_dependency() -> Result<()> {
+        use arrow::datatypes::{Field, Schema};
+        use datafusion_expr::logical_plan::table_scan;
+
+        // Floating-point `-0.0` and `+0.0` compare equal in GROUP BY but can
+        // diverge under `1.0 / f` (`-inf` vs `+inf`), so `1.0 / f` must NOT be
+        // eliminated from GROUP BY.
+        let schema = Schema::new(vec![
+            Field::new("f", DataType::Float64, true),
+            Field::new("c", DataType::Int64, true),
+        ]);
+        let plan = table_scan(Some("t"), &schema, None)?
+            .aggregate(
+                vec![col("f"), lit(1.0f64) / col("f")],
+                vec![count(col("c"))],
+            )?
+            .build()?;
+
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized = crate::Optimizer::with_rules(rules).optimize(
+            plan.clone(),
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized, plan);
+        Ok(())
+    }
+
+    #[test]
+    fn test_eliminate_case_and_is_null_functional_dependency() -> Result<()> {
+        use datafusion_expr::when;
+
+        let scan = test_table_scan()?;
+        let case_expr = when(col("a").is_null(), lit(0u32))
+            .otherwise(col("a"))?;
+        let plan = LogicalPlanBuilder::from(scan)
+            .aggregate(
+                vec![col("a"), col("a").is_null(), case_expr],
+                vec![count(col("c"))],
+            )?
+            .build()?;
+
+        let expected_schema = Arc::clone(plan.schema());
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized = crate::Optimizer::with_rules(rules).optimize(
+            plan,
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized.schema().as_arrow(), expected_schema.as_arrow());
+        let LogicalPlan::Projection(proj) = &optimized else {
+            panic!("expected Projection above Aggregate, got:\n{optimized}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection, got:\n{optimized}");
+        };
+        assert_eq!(agg.group_expr.len(), 1);
         Ok(())
     }
 }

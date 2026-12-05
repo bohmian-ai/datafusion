@@ -10,6 +10,7 @@ use arrow::array::{
     StringArrayType, StringViewArray,
 };
 use arrow::datatypes::{ArrowNativeType, DataType, Int32Type, Int64Type};
+use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::{Result, exec_datafusion_err};
 use datafusion_common::types::{NativeType, logical_string};
 use datafusion_expr::{
@@ -112,7 +113,12 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
             character_length_view(string_array)
         }
         DataType::Dictionary(_, _) => {
-            let dictionary = args[0].as_any_dictionary();
+            let compacted;
+            let mut dictionary = args[0].as_any_dictionary();
+            if dictionary.values().len() > dictionary.keys().len() {
+                compacted = garbage_collect_any_dictionary(dictionary)?;
+                dictionary = compacted.as_any_dictionary();
+            }
             let converted = character_length(&[Arc::clone(dictionary.values())])?;
             Ok(dictionary.with_values(converted))
         }
@@ -475,6 +481,41 @@ mod tests {
             ])
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_dictionary_character_length_compacts_oversized_dictionary() -> Result<()> {
+        use super::character_length;
+        use arrow::array::{ArrayRef, AsArray, DictionaryArray, StringViewArray};
+        use arrow::datatypes::Int32Type;
+        use std::sync::Arc;
+
+        let values: Vec<String> = (0..128)
+            .map(|i| format!("café_{i}_payload"))
+            .collect();
+        let keys = Int32Array::from(vec![Some(5), None, Some(100), Some(5)]);
+        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            keys,
+            Arc::new(StringViewArray::from(values.clone())),
+        )?);
+
+        let result = character_length(&[dict])?;
+        let out_dict = result.as_any_dictionary();
+        assert!(
+            out_dict.values().len() <= 4,
+            "oversized dictionary should be compacted before char counting"
+        );
+        let decoded = arrow::compute::cast(&result, &Int32)?;
+        assert_eq!(
+            decoded.as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![
+                Some(values[5].chars().count() as i32),
+                None,
+                Some(values[100].chars().count() as i32),
+                Some(values[5].chars().count() as i32),
+            ])
+        );
         Ok(())
     }
 }

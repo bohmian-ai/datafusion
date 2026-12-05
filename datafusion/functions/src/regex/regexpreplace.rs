@@ -271,6 +271,14 @@ enum PrefixAtom {
     Optional(Vec<u8>),
 }
 
+/// Compact, copyable descriptor indexing into [`PrefixDelimExtractor::prefix_bytes`].
+#[derive(Clone, Copy, Debug)]
+struct FlatPrefixAtom {
+    start: u16,
+    len: u16,
+    optional: bool,
+}
+
 /// Set of 1 to 3 ASCII delimiter bytes scanned with SIMD `memchr`/`memchr2`/`memchr3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DelimSet {
@@ -356,9 +364,17 @@ enum SuffixMode {
 /// while preserving 100% exact Rust `regex` semantics, including greedy
 /// backtracking of a trailing optional prefix and newline rejection in `.*$`.
 struct PrefixDelimExtractor {
-    atoms: Vec<PrefixAtom>,
+    prefix_bytes: Vec<u8>,
+    atoms: Vec<FlatPrefixAtom>,
     delims: DelimSet,
     suffix: SuffixMode,
+    /// Minimum input byte length required for a match.
+    min_input_len: usize,
+    /// Bitmask over `ByteView::prefix` (`u32`) for the leading required literal
+    /// (up to 4 bytes). Zero when the first atom is optional.
+    first_prefix_mask: u32,
+    /// Expected masked `ByteView::prefix` value for the leading required literal.
+    first_prefix_expected: u32,
 }
 
 impl PrefixDelimExtractor {
@@ -380,7 +396,7 @@ impl PrefixDelimExtractor {
         let cap_close = class_start + rel_close?;
         let delims = DelimSet::from_bytes(&body[class_start..cap_close])?;
 
-        let prefix_bytes = &body[..cap_open];
+        let prefix_bytes_raw = &body[..cap_open];
         let suffix_bytes = &body[cap_close + 3..];
 
         let suffix = match suffix_bytes {
@@ -422,17 +438,17 @@ impl PrefixDelimExtractor {
             _ => return None,
         };
 
-        let atoms = parse_prefix_atoms(prefix_bytes)?;
+        let parsed_atoms = parse_prefix_atoms(prefix_bytes_raw)?;
 
         // Verify deterministic non-overlapping transitions and exact 1-step
         // backtracking for an optional trailing atom before `([^<delims>]+)`.
-        for i in 0..atoms.len() {
-            if let PrefixAtom::Optional(opt) = &atoms[i] {
+        for i in 0..parsed_atoms.len() {
+            if let PrefixAtom::Optional(opt) = &parsed_atoms[i] {
                 if opt.is_empty() {
                     return None;
                 }
-                if i + 1 < atoms.len() {
-                    match &atoms[i + 1] {
+                if i + 1 < parsed_atoms.len() {
+                    match &parsed_atoms[i + 1] {
                         PrefixAtom::Literal(next_lit) => {
                             if next_lit.is_empty() || opt[0] == next_lit[0] {
                                 return None;
@@ -446,75 +462,131 @@ impl PrefixDelimExtractor {
             }
         }
 
+        // Flatten prefix atoms into a single contiguous byte buffer for
+        // cache-friendly scanning and precompute the 4-byte `ByteView.prefix`
+        // fast-reject filter.
+        let mut prefix_bytes = Vec::new();
+        let mut atoms = Vec::with_capacity(parsed_atoms.len());
+        let mut min_prefix_len = 0usize;
+        for atom in &parsed_atoms {
+            let (slice, optional) = match atom {
+                PrefixAtom::Literal(lit) => {
+                    min_prefix_len += lit.len();
+                    (lit.as_slice(), false)
+                }
+                PrefixAtom::Optional(opt) => (opt.as_slice(), true),
+            };
+            let start = u16::try_from(prefix_bytes.len()).ok()?;
+            let len = u16::try_from(slice.len()).ok()?;
+            prefix_bytes.extend_from_slice(slice);
+            atoms.push(FlatPrefixAtom {
+                start,
+                len,
+                optional,
+            });
+        }
+
+        let min_input_len = min_prefix_len
+            + 1
+            + usize::from(suffix == SuffixMode::RequiredDelimDotStar);
+
+        let (first_prefix_mask, first_prefix_expected) = match parsed_atoms.first() {
+            Some(PrefixAtom::Literal(lit)) if !lit.is_empty() => {
+                let n = lit.len().min(4);
+                let mut expected = [0u8; 4];
+                expected[..n].copy_from_slice(&lit[..n]);
+                let mask = if n == 4 {
+                    u32::MAX
+                } else {
+                    (1u32 << (n * 8)) - 1
+                };
+                (mask, u32::from_le_bytes(expected))
+            }
+            _ => (0, 0),
+        };
+
         Some(Self {
+            prefix_bytes,
             atoms,
             delims,
             suffix,
+            min_input_len,
+            first_prefix_mask,
+            first_prefix_expected,
         })
     }
 
-    /// Extracts capture group 1 as a sub-slice of `val`, or returns `val`
-    /// unchanged when the full anchored pattern does not match.
+    /// Returns `true` if an Arrow `StringView` entry is guaranteed not to match
+    /// based solely on its inline length and 4-byte prefix, avoiding any
+    /// `data_buffers` dereference.
     #[inline]
-    fn extract<'a>(&self, val: &'a str) -> &'a str {
-        let bytes = val.as_bytes();
+    fn fast_reject_view(&self, in_view: u128) -> bool {
+        let bv = ByteView::from(in_view);
+        (bv.length as usize) < self.min_input_len
+            || (bv.prefix & self.first_prefix_mask) != self.first_prefix_expected
+    }
+
+    /// Returns `Some((cap_start, cap_end))` for capture group 1 when the full
+    /// anchored pattern matches `bytes`, or `None` when the input does not match
+    /// (and should be returned unchanged).
+    #[inline]
+    fn extract_range(&self, bytes: &[u8]) -> Option<(usize, usize)> {
         let mut pos = 0usize;
         let mut last_opt_start: Option<usize> = None;
 
         for (idx, atom) in self.atoms.iter().enumerate() {
-            match atom {
-                PrefixAtom::Literal(lit) => {
-                    if !bytes[pos..].starts_with(lit) {
-                        return val;
-                    }
-                    pos += lit.len();
+            let start = atom.start as usize;
+            let lit = &self.prefix_bytes[start..start + atom.len as usize];
+            if !atom.optional {
+                if !bytes[pos..].starts_with(lit) {
+                    return None;
                 }
-                PrefixAtom::Optional(opt) => {
-                    if bytes[pos..].starts_with(opt) {
-                        if idx + 1 == self.atoms.len() {
-                            last_opt_start = Some(pos);
-                        }
-                        pos += opt.len();
-                    }
+                pos += lit.len();
+            } else if bytes[pos..].starts_with(lit) {
+                if idx + 1 == self.atoms.len() {
+                    last_opt_start = Some(pos);
                 }
+                pos += lit.len();
             }
         }
 
         match self.delims.find(&bytes[pos..]) {
             Some(rel_delim) => {
                 if self.suffix == SuffixMode::EndOfString {
-                    return val;
+                    return None;
                 }
                 let (cap_start, delim_pos) = if rel_delim == 0 {
-                    if let Some(opt_start) = last_opt_start {
-                        (opt_start, pos)
-                    } else {
-                        return val;
-                    }
+                    (last_opt_start?, pos)
                 } else {
                     (pos, pos + rel_delim)
                 };
 
                 if memchr(b'\n', &bytes[delim_pos + 1..]).is_some() {
-                    return val;
+                    return None;
                 }
 
-                &val[cap_start..delim_pos]
+                Some((cap_start, delim_pos))
             }
             None => match self.suffix {
-                SuffixMode::RequiredDelimDotStar => val,
+                SuffixMode::RequiredDelimDotStar => None,
                 SuffixMode::OptionalDelimDotStar | SuffixMode::EndOfString => {
                     if pos == bytes.len() {
-                        if let Some(opt_start) = last_opt_start {
-                            &val[opt_start..pos]
-                        } else {
-                            val
-                        }
+                        last_opt_start.map(|opt_start| (opt_start, pos))
                     } else {
-                        &val[pos..]
+                        Some((pos, bytes.len()))
                     }
                 }
             },
+        }
+    }
+
+    /// Extracts capture group 1 as a sub-slice of `val`, or returns `val`
+    /// unchanged when the full anchored pattern does not match.
+    #[inline]
+    fn extract<'a>(&self, val: &'a str) -> &'a str {
+        match self.extract_range(val.as_bytes()) {
+            Some((start, end)) => &val[start..end],
+            None => val,
         }
     }
 }
@@ -1166,12 +1238,16 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         }
         DataType::Utf8View => {
             let string_view_array = as_string_view_array(&args[0])?;
-            let result = regexp_replace_string_view_zero_copy(
-                string_view_array,
-                &mut opt_re,
-                limit,
-                replacement.as_str(),
-            )?;
+            let result = if let Some(extractor) = opt_re.prefix_delim.as_ref() {
+                regexp_replace_string_view_prefix_delim(string_view_array, extractor)?
+            } else {
+                regexp_replace_string_view_zero_copy(
+                    string_view_array,
+                    &mut opt_re,
+                    limit,
+                    replacement.as_str(),
+                )?
+            };
             Ok(Arc::new(result) as ArrayRef)
         }
         _ => unreachable!(
@@ -1225,11 +1301,206 @@ fn validate_outlined_view_bounds(
     Ok((buffer_index, offset))
 }
 
+/// Direct-mapped cache slot index for a non-zero Arrow `StringView` `u128`.
+///
+/// Mixes both 64-bit halves (length + prefix and buffer_index + offset) with a
+/// Fibonacci multiplier so both inline and outlined views distribute evenly.
+#[inline]
+fn hash_view_slot(in_view: u128, mask: usize) -> usize {
+    let mixed = ((in_view as u64) ^ ((in_view >> 64) as u64))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed >> 32) as usize) & mask
+}
+
+/// Drops unreferenced input buffers from `out_buffers` and remaps all outlined
+/// views in `out_views` to the compacted `0..` buffer indices.
+fn compact_string_view_buffers(
+    out_views: &mut [u128],
+    out_buffers: &mut Vec<Buffer>,
+    input_buf_count: usize,
+    referenced_input_buffers: &[bool],
+) {
+    if input_buf_count == 0 || !referenced_input_buffers.iter().any(|&used| !used) {
+        return;
+    }
+    let total_bufs = out_buffers.len();
+    let mut remap = vec![0u32; total_bufs];
+    let mut compacted = Vec::with_capacity(total_bufs);
+    for (old_idx, buf) in std::mem::take(out_buffers).into_iter().enumerate() {
+        let keep = old_idx >= input_buf_count || referenced_input_buffers[old_idx];
+        if keep {
+            remap[old_idx] = compacted.len() as u32;
+            compacted.push(buf);
+        }
+    }
+    *out_buffers = compacted;
+    if !out_buffers.is_empty() {
+        for view in out_views.iter_mut() {
+            let mut bv = ByteView::from(*view);
+            if bv.length > 12 {
+                bv.buffer_index = remap[bv.buffer_index as usize];
+                *view = bv.into();
+            }
+        }
+    }
+}
+
+/// Evaluates a [`PrefixDelimExtractor`] directly over a [`StringViewArray`]
+/// without allocating output string buffers.
+///
+/// Exploits three properties of Arrow `StringViewArray` and `PrefixDelimExtractor`:
+/// 1. **View deduplication**: two non-null rows with identical `u128` views
+///    (common when decoded from dictionary-encoded columns such as `vortex.dict`
+///    or Parquet dictionaries) always produce the exact same output `ByteView`,
+///    skipping buffer dereference and extraction via a 1-entry register cache
+///    plus a direct-mapped L2 cache.
+/// 2. **Inline prefix rejection**: `ByteView.length` and `ByteView.prefix`
+///    reject non-matching rows without dereferencing `data_buffers`.
+/// 3. **Zero-copy slicing**: every match is a contiguous sub-slice of the input,
+///    so outputs are either inline (`<= 12` bytes) or sub-views of `input_buffers`.
+///
+/// # Errors
+///
+/// Returns an execution error only if an input `StringView` offset overflows
+/// `u32` (unreachable for valid `StringViewArray` inputs).
+fn regexp_replace_string_view_prefix_delim(
+    string_view_array: &StringViewArray,
+    extractor: &PrefixDelimExtractor,
+) -> Result<StringViewArray> {
+    const MAX_CACHE_SLOTS: usize = 4096;
+    const MIN_CACHE_LEN: usize = 64;
+
+    let len = string_view_array.len();
+    let input_views = string_view_array.views();
+    let input_buffers = string_view_array.data_buffers();
+    let input_buf_count = input_buffers.len();
+    let mut out_buffers: Vec<Buffer> = input_buffers.to_vec();
+    let mut out_views: Vec<u128> = Vec::with_capacity(len);
+    let mut referenced_input_buffers = vec![false; input_buf_count];
+
+    let has_nulls = string_view_array.null_count() > 0;
+    let mut prev_in: u128 = 0;
+    let mut prev_out: u128 = 0;
+
+    // `0u128` represents the empty string, which `PrefixDelimExtractor` never
+    // matches (min_input_len >= 1) and handles before touching the cache, so
+    // `0u128` is an impossible cache key and needs no separate validity tag.
+    let cache_slots = if len >= MIN_CACHE_LEN {
+        len.next_power_of_two().min(MAX_CACHE_SLOTS)
+    } else {
+        0
+    };
+    let cache_mask = cache_slots.saturating_sub(1);
+    let mut cache: Vec<(u128, u128)> = if cache_slots > 0 {
+        vec![(0u128, 0u128); cache_slots]
+    } else {
+        Vec::new()
+    };
+
+    for i in 0..len {
+        if has_nulls && string_view_array.is_null(i) {
+            out_views.push(0);
+            continue;
+        }
+
+        let in_view = input_views[i];
+        if in_view == 0 {
+            out_views.push(0);
+            continue;
+        }
+        if in_view == prev_in {
+            out_views.push(prev_out);
+            continue;
+        }
+
+        let slot = if cache_slots > 0 {
+            let s = hash_view_slot(in_view, cache_mask);
+            // SAFETY: `cache_slots` is a power of two and `s <= cache_mask < cache.len()`.
+            let entry = unsafe { *cache.get_unchecked(s) };
+            if entry.0 == in_view {
+                prev_in = in_view;
+                prev_out = entry.1;
+                out_views.push(entry.1);
+                continue;
+            }
+            s
+        } else {
+            0
+        };
+
+        let out_view = if extractor.fast_reject_view(in_view) {
+            let input_bv = ByteView::from(in_view);
+            if input_bv.length > 12 {
+                referenced_input_buffers[input_bv.buffer_index as usize] = true;
+            }
+            in_view
+        } else {
+            // SAFETY: `i < string_view_array.len()` and row `i` is non-null.
+            let val = unsafe { string_view_array.value_unchecked(i) };
+            match extractor.extract_range(val.as_bytes()) {
+                None => {
+                    let input_bv = ByteView::from(in_view);
+                    if input_bv.length > 12 {
+                        referenced_input_buffers[input_bv.buffer_index as usize] = true;
+                    }
+                    in_view
+                }
+                Some((cap_start, cap_end)) => {
+                    let res_bytes = &val.as_bytes()[cap_start..cap_end];
+                    if res_bytes.len() <= 12 {
+                        make_view(res_bytes, 0, 0)
+                    } else {
+                        let input_bv = ByteView::from(in_view);
+                        let new_offset = checked_slice_offset(input_bv.offset, cap_start)
+                            .ok_or_else(|| {
+                                datafusion_common::DataFusionError::Execution(format!(
+                                    "regexp_replace output buffer offset exceeds {}",
+                                    u32::MAX
+                                ))
+                            })?;
+                        referenced_input_buffers[input_bv.buffer_index as usize] = true;
+                        make_view(res_bytes, input_bv.buffer_index, new_offset)
+                    }
+                }
+            }
+        };
+
+        if cache_slots > 0 {
+            // SAFETY: `slot <= cache_mask < cache.len()`.
+            unsafe {
+                *cache.get_unchecked_mut(slot) = (in_view, out_view);
+            }
+        }
+        prev_in = in_view;
+        prev_out = out_view;
+        out_views.push(out_view);
+    }
+
+    compact_string_view_buffers(
+        &mut out_views,
+        &mut out_buffers,
+        input_buf_count,
+        &referenced_input_buffers,
+    );
+
+    let nulls = string_view_array.nulls().cloned();
+    // SAFETY: Every view is either masked by `nulls`, an inline UTF-8 view
+    // (`<= 12` bytes), or a valid UTF-8 sub-slice of an input `StringViewArray`
+    // buffer with a checked `u32` offset whose buffer was retained and remapped.
+    Ok(unsafe {
+        StringViewArray::new_unchecked(
+            ScalarBuffer::from(out_views),
+            out_buffers.into(),
+            nulls,
+        )
+    })
+}
+
 /// Applies `opt_re` to a [`StringViewArray`] using zero-copy `ByteView` slicing
 /// whenever a row's replacement output is a contiguous sub-slice of the input
 /// string whose adjusted offset fits in `u32` (including unmodified rows,
 /// prefix/suffix removals, and capture-group extractions such as URL host
-/// extraction).
+/// extraction), with `u128` view deduplication for repeated views.
 ///
 /// Any output longer than 12 bytes that is not a representable contiguous slice
 /// of the input is appended to newly allocated 2 MiB output buffers. When no
@@ -1248,20 +1519,66 @@ fn regexp_replace_string_view_zero_copy(
     replacement: &str,
 ) -> Result<StringViewArray> {
     const OUT_BLOCK_SIZE: usize = 2 * 1024 * 1024;
+    const MAX_CACHE_SLOTS: usize = 4096;
+    const MIN_CACHE_LEN: usize = 64;
 
+    let len = string_view_array.len();
     let input_views = string_view_array.views();
     let input_buffers = string_view_array.data_buffers();
     let input_buf_count = input_buffers.len();
     let mut out_buffers: Vec<Buffer> = input_buffers.to_vec();
     let mut in_progress: Vec<u8> = Vec::new();
-    let mut out_views: Vec<u128> = Vec::with_capacity(string_view_array.len());
+    let mut out_views: Vec<u128> = Vec::with_capacity(len);
     let mut referenced_input_buffers = vec![false; input_buf_count];
 
-    for i in 0..string_view_array.len() {
-        if string_view_array.is_null(i) {
+    let has_nulls = string_view_array.null_count() > 0;
+    let mut empty_out: Option<u128> = None;
+    let mut prev_in: u128 = 0;
+    let mut prev_out: u128 = 0;
+
+    let cache_slots = if len >= MIN_CACHE_LEN {
+        len.next_power_of_two().min(MAX_CACHE_SLOTS)
+    } else {
+        0
+    };
+    let cache_mask = cache_slots.saturating_sub(1);
+    let mut cache: Vec<(u128, u128)> = if cache_slots > 0 {
+        vec![(0u128, 0u128); cache_slots]
+    } else {
+        Vec::new()
+    };
+
+    for i in 0..len {
+        if has_nulls && string_view_array.is_null(i) {
             out_views.push(0);
             continue;
         }
+
+        let in_view = input_views[i];
+        if in_view == 0 {
+            if let Some(cached_empty) = empty_out {
+                out_views.push(cached_empty);
+                continue;
+            }
+        } else if in_view == prev_in {
+            out_views.push(prev_out);
+            continue;
+        }
+
+        let slot = if in_view != 0 && cache_slots > 0 {
+            let s = hash_view_slot(in_view, cache_mask);
+            // SAFETY: `cache_slots` is a power of two and `s <= cache_mask < cache.len()`.
+            let entry = unsafe { *cache.get_unchecked(s) };
+            if entry.0 == in_view {
+                prev_in = in_view;
+                prev_out = entry.1;
+                out_views.push(entry.1);
+                continue;
+            }
+            s
+        } else {
+            0
+        };
 
         // SAFETY: `i < string_view_array.len()` and row `i` is non-null.
         let val = unsafe { string_view_array.value_unchecked(i) };
@@ -1269,104 +1586,96 @@ fn regexp_replace_string_view_zero_copy(
         let res_bytes = result.as_bytes();
         let res_len = res_bytes.len();
 
-        if res_len <= 12 {
-            out_views.push(make_view(res_bytes, 0, 0));
-            continue;
-        }
+        let out_view = if res_len <= 12 {
+            make_view(res_bytes, 0, 0)
+        } else {
+            let val_start = val.as_ptr() as usize;
+            let val_end = val_start + val.len();
+            let res_start = res_bytes.as_ptr() as usize;
+            let res_end = res_start + res_len;
 
-        let val_start = val.as_ptr() as usize;
-        let val_end = val_start + val.len();
-        let res_start = res_bytes.as_ptr() as usize;
-        let res_end = res_start + res_len;
-
-        let mut zero_copied = false;
-        if res_start >= val_start && res_end <= val_end {
-            // `result` is a contiguous UTF-8 slice of `val`. Since `res_len > 12`,
-            // `val.len() > 12`, so `input_views[i]` is an outlined view pointing
-            // into `input_buffers[input_bv.buffer_index]`.
-            let input_bv = ByteView::from(input_views[i]);
-            if res_start == val_start && res_len == val.len() {
-                out_views.push(input_views[i]);
-                referenced_input_buffers[input_bv.buffer_index as usize] = true;
-                zero_copied = true;
-            } else {
-                let rel_offset = res_start - val_start;
-                if let Some(new_offset) =
-                    checked_slice_offset(input_bv.offset, rel_offset)
-                {
-                    // `res_len <= val.len() <= u32::MAX` because `val` came from a valid
-                    // `StringViewArray`, and `new_offset` is checked to fit in `u32`.
-                    out_views.push(make_view(
-                        res_bytes,
-                        input_bv.buffer_index,
-                        new_offset,
-                    ));
+            let mut maybe_zero_copy: Option<u128> = None;
+            if res_start >= val_start && res_end <= val_end {
+                // `result` is a contiguous UTF-8 slice of `val`. Since `res_len > 12`,
+                // `val.len() > 12`, so `in_view` is an outlined view pointing
+                // into `input_buffers[input_bv.buffer_index]`.
+                let input_bv = ByteView::from(in_view);
+                if res_start == val_start && res_len == val.len() {
                     referenced_input_buffers[input_bv.buffer_index as usize] = true;
-                    zero_copied = true;
+                    maybe_zero_copy = Some(in_view);
+                } else {
+                    let rel_offset = res_start - val_start;
+                    if let Some(new_offset) =
+                        checked_slice_offset(input_bv.offset, rel_offset)
+                    {
+                        referenced_input_buffers[input_bv.buffer_index as usize] = true;
+                        maybe_zero_copy = Some(make_view(
+                            res_bytes,
+                            input_bv.buffer_index,
+                            new_offset,
+                        ));
+                    }
                 }
             }
-        }
 
-        if !zero_copied {
-            if !in_progress.is_empty()
-                && in_progress
-                    .len()
-                    .checked_add(res_len)
-                    .is_none_or(|n| n > OUT_BLOCK_SIZE)
-            {
-                let flushed = std::mem::replace(
-                    &mut in_progress,
-                    Vec::with_capacity(OUT_BLOCK_SIZE.max(res_len)),
-                );
-                out_buffers.push(Buffer::from_vec(flushed));
+            if let Some(view) = maybe_zero_copy {
+                view
+            } else {
+                if !in_progress.is_empty()
+                    && in_progress
+                        .len()
+                        .checked_add(res_len)
+                        .is_none_or(|n| n > OUT_BLOCK_SIZE)
+                {
+                    let flushed = std::mem::replace(
+                        &mut in_progress,
+                        Vec::with_capacity(OUT_BLOCK_SIZE.max(res_len)),
+                    );
+                    out_buffers.push(Buffer::from_vec(flushed));
+                }
+                let (buffer_index, offset) = validate_outlined_view_bounds(
+                    res_len,
+                    out_buffers.len(),
+                    in_progress.len(),
+                )?;
+                in_progress.extend_from_slice(res_bytes);
+                make_view(res_bytes, buffer_index, offset)
             }
-            let (buffer_index, offset) = validate_outlined_view_bounds(
-                res_len,
-                out_buffers.len(),
-                in_progress.len(),
-            )?;
-            in_progress.extend_from_slice(res_bytes);
-            out_views.push(make_view(res_bytes, buffer_index, offset));
+        };
+
+        if in_view == 0 {
+            empty_out = Some(out_view);
+        } else {
+            if cache_slots > 0 {
+                // SAFETY: `slot <= cache_mask < cache.len()`.
+                unsafe {
+                    *cache.get_unchecked_mut(slot) = (in_view, out_view);
+                }
+            }
+            prev_in = in_view;
+            prev_out = out_view;
         }
+        out_views.push(out_view);
     }
 
     if !in_progress.is_empty() {
         out_buffers.push(Buffer::from_vec(in_progress));
     }
-    if input_buf_count > 0 && referenced_input_buffers.iter().any(|&used| !used) {
-        // Drop every unreferenced input buffer and remap remaining buffer
-        // indices to a contiguous `0..` range.
-        let total_bufs = out_buffers.len();
-        let mut remap = vec![0u32; total_bufs];
-        let mut compacted = Vec::with_capacity(total_bufs);
-        for (old_idx, buf) in out_buffers.into_iter().enumerate() {
-            let keep =
-                old_idx >= input_buf_count || referenced_input_buffers[old_idx];
-            if keep {
-                remap[old_idx] = compacted.len() as u32;
-                compacted.push(buf);
-            }
-        }
-        out_buffers = compacted;
-        if !out_buffers.is_empty() {
-            for view in &mut out_views {
-                let mut bv = ByteView::from(*view);
-                if bv.length > 12 {
-                    bv.buffer_index = remap[bv.buffer_index as usize];
-                    *view = bv.into();
-                }
-            }
-        }
-    }
+    compact_string_view_buffers(
+        &mut out_views,
+        &mut out_buffers,
+        input_buf_count,
+        &referenced_input_buffers,
+    );
 
     let nulls = string_view_array.nulls().cloned();
     // SAFETY: Every view is either masked by `nulls`, an inline UTF-8 view
     // (`<= 12` bytes), a valid UTF-8 sub-slice of an input `StringViewArray`
     // buffer with a checked `u32` offset, or a valid UTF-8 slice appended to
     // `out_buffers` with `len`, `buffer_index`, and `offset` validated to fit
-    // in `u32`. When unreferenced input buffers are drained, every outlined
-    // view is a generated view whose `buffer_index >= input_buf_count`, so
-    // subtracting `input_buf_count` yields an in-bounds index into `out_buffers`.
+    // in `u32`. Unreferenced input buffers are dropped and all remaining
+    // outlined views have their `buffer_index` remapped to valid `out_buffers`
+    // indices.
     Ok(unsafe {
         StringViewArray::new_unchecked(
             ScalarBuffer::from(out_views),
@@ -2275,5 +2584,400 @@ mod tests {
                 "malformed pattern {malformed:?} must return an error"
             );
         }
+    }
+
+    #[test]
+    fn test_dictionary_array_lifting_parity_and_edge_cases() {
+        use arrow::array::{DictionaryArray, Int32Array, LargeStringArray};
+        use arrow::datatypes::Int32Type;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::ReturnFieldArgs;
+
+        let func = RegexpReplaceFunc::new();
+        let pattern = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let replacement = r"\1";
+
+        let invoke_dict = |dict: ArrayRef, pat: &str, rep: &str| -> Result<ArrayRef> {
+            let arg_fields = vec![
+                Arc::new(Field::new("s", dict.data_type().clone(), true)),
+                Arc::new(Field::new("p", DataType::Utf8View, true)),
+                Arc::new(Field::new("r", DataType::Utf8View, true)),
+            ];
+            let pat_scalar = ScalarValue::Utf8View(Some(pat.to_string()));
+            let rep_scalar = ScalarValue::Utf8View(Some(rep.to_string()));
+            let return_field = func.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &[None, Some(&pat_scalar), Some(&rep_scalar)],
+            })?;
+            let out = func.invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Array(dict),
+                    ColumnarValue::Scalar(pat_scalar),
+                    ColumnarValue::Scalar(rep_scalar),
+                ],
+                arg_fields,
+                number_rows: 0,
+                return_field,
+                config_options: Arc::new(ConfigOptions::default()),
+            })?;
+            match out {
+                ColumnarValue::Array(arr) => Ok(arr),
+                ColumnarValue::Scalar(_) => unreachable!("expected array"),
+            }
+        };
+
+        let sample_values: Vec<Option<&str>> = vec![
+            Some("https://www.example.com/a/b/c"),
+            Some("http://short.io/x"),
+            Some("https://www.very-long-domain-name.example.org/path?q=1"),
+            Some(""),
+            Some("not-a-url-outlined-string-preserved"),
+            None, // NULL inside dictionary values
+            Some("https://www.café.example.jp/パス/🚀"),
+        ];
+        // Keys with repeats, NULL keys, and referencing a NULL value entry (index 5).
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(1),
+            None,
+            Some(2),
+            Some(0),
+            Some(3),
+            Some(5),
+            Some(4),
+            Some(6),
+            Some(2),
+            Some(0),
+        ]);
+
+        // Test across Utf8, LargeUtf8, and Utf8View dictionary value types.
+        let value_arrays: Vec<(DataType, ArrayRef)> = vec![
+            (
+                DataType::Utf8,
+                Arc::new(StringArray::from(sample_values.clone())),
+            ),
+            (
+                DataType::LargeUtf8,
+                Arc::new(LargeStringArray::from(sample_values.clone())),
+            ),
+            (
+                DataType::Utf8View,
+                Arc::new(StringViewArray::from(sample_values.clone())),
+            ),
+        ];
+
+        let re = Regex::new(pattern).unwrap();
+        for (leaf_dt, values) in value_arrays {
+            let dict = Arc::new(
+                DictionaryArray::<Int32Type>::try_new(keys.clone(), values).unwrap(),
+            ) as ArrayRef;
+            let out = invoke_dict(Arc::clone(&dict), pattern, replacement).unwrap();
+            assert!(
+                matches!(out.data_type(), DataType::Dictionary(_, v) if v.as_ref() == &leaf_dt),
+                "expected Dictionary(_, {leaf_dt:?}), got {:?}",
+                out.data_type()
+            );
+            out.to_data().validate_full().unwrap();
+
+            // Cast output to Utf8View and compare row-for-row against Regex::replacen.
+            let decoded = arrow::compute::cast(&out, &DataType::Utf8View).unwrap();
+            let decoded_view = decoded.as_string_view();
+            assert_eq!(decoded_view.len(), keys.len());
+            for row in 0..keys.len() {
+                if keys.is_null(row) {
+                    assert!(decoded_view.is_null(row));
+                    continue;
+                }
+                let val_idx = keys.value(row) as usize;
+                match sample_values[val_idx] {
+                    None => assert!(decoded_view.is_null(row)),
+                    Some(s) => {
+                        let expected = re.replacen(s, 1, "${1}");
+                        assert_eq!(decoded_view.value(row), expected.as_ref());
+                    }
+                }
+            }
+        }
+
+        // Oversized/filtered dictionary (`values.len() > keys.len()`): triggers
+        // `garbage_collect_any_dictionary` before evaluating regexp_replace.
+        let big_values: Vec<String> = (0..200)
+            .map(|i| format!("https://www.host{i}.example.com/path/{i}"))
+            .collect();
+        let filtered_keys = Int32Array::from(vec![Some(17), None, Some(142), Some(17)]);
+        let oversized_dict = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                filtered_keys,
+                Arc::new(StringViewArray::from(big_values)),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        let out_filtered = invoke_dict(oversized_dict, pattern, replacement).unwrap();
+        let out_filtered_dict = out_filtered.as_any_dictionary();
+        assert!(
+            out_filtered_dict.values().len() <= 4,
+            "oversized dictionary should be compacted before evaluation"
+        );
+        let decoded_filtered =
+            arrow::compute::cast(&out_filtered, &DataType::Utf8View).unwrap();
+        let fv = decoded_filtered.as_string_view();
+        assert_eq!(fv.value(0), "host17.example.com");
+        assert!(fv.is_null(1));
+        assert_eq!(fv.value(2), "host142.example.com");
+        assert_eq!(fv.value(3), "host17.example.com");
+
+        // Empty dictionary array returns empty dictionary array.
+        let empty_dict = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(Vec::<Option<i32>>::new()),
+                Arc::new(StringViewArray::from(Vec::<Option<&str>>::new())),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        let out_empty = invoke_dict(empty_dict, pattern, replacement).unwrap();
+        assert_eq!(out_empty.len(), 0);
+        assert!(matches!(out_empty.data_type(), DataType::Dictionary(_, _)));
+
+        // Invalid regex on DictionaryArray must return an error just like non-dict.
+        let err = invoke_dict(
+            Arc::new(
+                DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(vec![Some(0)]),
+                    Arc::new(StringViewArray::from(vec!["http://a.com/"])),
+                )
+                .unwrap(),
+            ),
+            "[unclosed",
+            "x",
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_utf8view_dedup_cache_prefix_delim_and_general_parity() {
+        use arrow::array::UInt32Array;
+
+        // Build 1,859 unique URLs across multiple buffers and take 4,706 rows
+        // (simulating `vortex.dict` decoded to `StringViewArray` with ~2.5x dedup,
+        // repeated `u128` views, empty strings, inline <=12 B, outlined >12 B,
+        // non-matching rows, and NULLs).
+        let unique_count = 1_859usize;
+        let row_count = 4_706usize;
+        let mut builder = StringViewBuilder::with_capacity(unique_count)
+            .with_fixed_block_size(4096);
+        let mut unique_strings: Vec<Option<String>> = Vec::with_capacity(unique_count);
+        for i in 0..unique_count {
+            let s = match i % 10 {
+                0 => Some(String::new()),
+                1 => Some(format!("http://h{i}.io/p")), // inline output <= 12 B
+                2 => Some(format!("https://www.very-long-domain-{i}.example.org/a/b/c?x={i}")),
+                3 => Some(format!("not-a-url-row-{i}-without-http-prefix")),
+                4 => Some(format!("https://www.host{i}.com/line1\nline2")), // newline rejects .*$
+                5 => Some("short".to_string()),
+                6 => None,
+                7 => Some(format!("http://sub{i}.café.example.jp/パス/{i}")),
+                8 => Some("https://www./path".to_string()), // trailing optional backtrack -> "www."
+                _ => Some(format!("https://domain-{i}.net/index.html")),
+            };
+            match &s {
+                Some(val) => builder.append_value(val),
+                None => builder.append_null(),
+            }
+            unique_strings.push(s);
+        }
+        let unique_arr = builder.finish();
+        assert!(unique_arr.data_buffers().len() > 1);
+
+        // Build indices with both consecutive and non-consecutive repeats.
+        let mut indices = Vec::with_capacity(row_count);
+        for r in 0..row_count {
+            let idx = if r % 7 == 0 {
+                0 // frequent empty string
+            } else if r % 5 == 1 && r > 0 {
+                indices[r - 1] // consecutive duplicate
+            } else {
+                ((r * 73 + 19) % unique_count) as u32
+            };
+            indices.push(idx);
+        }
+        let taken = arrow::compute::take(
+            &unique_arr,
+            &UInt32Array::from(indices.clone()),
+            None,
+        )
+        .unwrap();
+        let input_view = taken.as_string_view().clone();
+
+        // 1. PrefixDelimExtractor fast path (Q28 pattern).
+        let q28_pat = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let q28_re = Regex::new(q28_pat).unwrap();
+        let out_q28 = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(input_view.clone()),
+            Arc::new(StringArray::from(vec![q28_pat])),
+            Arc::new(StringArray::from(vec![r"\1"])),
+        ])
+        .unwrap();
+        let out_q28_view = out_q28.as_string_view();
+        out_q28_view.to_data().validate_full().unwrap();
+        assert_eq!(out_q28_view.len(), row_count);
+        for (row, &idx) in indices.iter().enumerate() {
+            match &unique_strings[idx as usize] {
+                None => assert!(out_q28_view.is_null(row)),
+                Some(s) => {
+                    let expected = q28_re.replacen(s, 1, "${1}");
+                    assert_eq!(
+                        out_q28_view.value(row),
+                        expected.as_ref(),
+                        "Q28 mismatch at row={row} input={s:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. General regex path with allocated outputs (> 12 B) AND empty-string match (`^$`).
+        for (pat, rep) in [
+            (r"^https?://", "REPLACED_SCHEME_PREFIX://"),
+            (r"^$", "EMPTY_STRING_REPLACED_OUTLINED"),
+        ] {
+            let re = Regex::new(pat).unwrap();
+            let out = regexp_replace_static_pattern_replace::<i32>(&[
+                Arc::new(input_view.clone()),
+                Arc::new(StringArray::from(vec![pat])),
+                Arc::new(StringArray::from(vec![rep])),
+            ])
+            .unwrap();
+            let out_v = out.as_string_view();
+            out_v.to_data().validate_full().unwrap();
+            assert_eq!(out_v.len(), row_count);
+            for (row, &idx) in indices.iter().enumerate() {
+                match &unique_strings[idx as usize] {
+                    None => assert!(out_v.is_null(row)),
+                    Some(s) => {
+                        let expected = re.replacen(s, 1, rep);
+                        assert_eq!(
+                            out_v.value(row),
+                            expected.as_ref(),
+                            "general mismatch for pat={pat:?} at row={row} input={s:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_dictionary_and_dedup_stringview_timing_and_parity() {
+        use arrow::array::{DictionaryArray, Int32Array};
+        use arrow::datatypes::Int32Type;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_common::instant::Instant;
+        use datafusion_expr::ReturnFieldArgs;
+
+        // Simulate ClickBench Q28 `Referer` chunk: ~1,859 unique URLs across
+        // ~4,706 rows repeated 20x (~94,120 rows) to measure dict-lifted vs
+        // view-deduped `StringViewArray` vs unique-buffer `StringViewArray`.
+        let unique_count = 1_859usize;
+        let row_count = 47_060usize;
+        let unique_urls: Vec<String> = (0..unique_count)
+            .map(|i| {
+                if i % 5 == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "https://www.domain-{i}.example.org/section/{}/page?id={i}&ref=clickbench",
+                        i % 37
+                    )
+                }
+            })
+            .collect();
+        let keys: Vec<i32> = (0..row_count)
+            .map(|r| {
+                if r % 3 == 0 {
+                    0
+                } else {
+                    ((r * 73 + 19) % unique_count) as i32
+                }
+            })
+            .collect();
+
+        let dict_values = Arc::new(StringViewArray::from(unique_urls.clone())) as ArrayRef;
+        let dict_arr = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(keys.clone()),
+                Arc::clone(&dict_values),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        // Decoded StringViewArray sharing the exact `u128` views (like `vortex.dict` -> `StringViewArray`).
+        let shared_view_arr = arrow::compute::take(
+            &dict_values,
+            &Int32Array::from(keys.clone()),
+            None,
+        )
+        .unwrap();
+        // Materialized StringViewArray with distinct offsets per row (no shared `u128` views).
+        let unique_offset_rows: Vec<&str> = keys
+            .iter()
+            .map(|&k| unique_urls[k as usize].as_str())
+            .collect();
+        let unshared_view_arr =
+            Arc::new(StringViewArray::from(unique_offset_rows)) as ArrayRef;
+
+        let func = RegexpReplaceFunc::new();
+        let pat = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let rep = r"\1";
+        let pat_scalar = ScalarValue::Utf8View(Some(pat.to_string()));
+        let rep_scalar = ScalarValue::Utf8View(Some(rep.to_string()));
+
+        let run_udf = |arr: ArrayRef| -> ArrayRef {
+            let arg_fields = vec![
+                Arc::new(Field::new("s", arr.data_type().clone(), true)),
+                Arc::new(Field::new("p", DataType::Utf8View, true)),
+                Arc::new(Field::new("r", DataType::Utf8View, true)),
+            ];
+            let return_field = func
+                .return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &arg_fields,
+                    scalar_arguments: &[None, Some(&pat_scalar), Some(&rep_scalar)],
+                })
+                .unwrap();
+            match func
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(arr),
+                        ColumnarValue::Scalar(pat_scalar.clone()),
+                        ColumnarValue::Scalar(rep_scalar.clone()),
+                    ],
+                    arg_fields,
+                    number_rows: row_count,
+                    return_field,
+                    config_options: Arc::new(ConfigOptions::default()),
+                })
+                .unwrap()
+            {
+                ColumnarValue::Array(a) => a,
+                ColumnarValue::Scalar(_) => unreachable!(),
+            }
+        };
+
+        let t0 = Instant::now();
+        let out_dict = run_udf(dict_arr);
+        let d_dict = t0.elapsed();
+
+        let t1 = Instant::now();
+        let out_shared = run_udf(shared_view_arr);
+        let d_shared = t1.elapsed();
+
+        let t2 = Instant::now();
+        let out_unshared = run_udf(unshared_view_arr);
+        let d_unshared = t2.elapsed();
+
+        eprintln!(
+            "Q28 regexp_replace ({row_count} rows, {unique_count} unique): dict={d_dict:?}, shared_view_dedup={d_shared:?}, unshared_view={d_unshared:?}"
+        );
+
+        let decoded_dict = arrow::compute::cast(&out_dict, &DataType::Utf8View).unwrap();
+        assert_eq!(decoded_dict.as_string_view(), out_shared.as_string_view());
+        assert_eq!(out_shared.as_string_view(), out_unshared.as_string_view());
     }
 }
