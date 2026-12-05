@@ -1184,4 +1184,54 @@ mod tests {
         assert_eq!(table.estimated_bytes(), 0);
         Ok(())
     }
+
+    #[test]
+    fn test_scatter_utf8view_inline_outlined_and_nulls() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8View, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let urls = StringViewArray::from_iter(vec![
+            Some("short"),
+            None,
+            Some("https://clickbench.example.org/page/item/00000042"),
+            Some("skipped-row-payload"),
+        ]);
+        let vals = Int64Array::from(vec![10, 20, 30, 40]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(urls), Arc::new(vals)],
+        )?;
+
+        let mut table = DirectRadixScatterTable::try_new(schema, 2)?;
+        table.scatter_batch(&batch, &[0, 1, 0, SKIP_BUCKET], &[100, 200, 300, 400])?;
+
+        let (b0, h0) = table.take_bucket(0)?.expect("bucket 0 non-empty");
+        assert_eq!(h0, vec![100, 300]);
+        let u0 = b0
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(u0.len(), 2);
+        assert_eq!(u0.value(0), "short");
+        assert_eq!(
+            u0.value(1),
+            "https://clickbench.example.org/page/item/00000042"
+        );
+
+        let (b1, h1) = table.take_bucket(1)?.expect("bucket 1 non-empty");
+        assert_eq!(h1, vec![200]);
+        let u1 = b1
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(u1.len(), 1);
+        assert!(u1.is_null(0));
+        assert_eq!(table.estimated_bytes(), 0);
+        Ok(())
+    }
 }

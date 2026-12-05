@@ -123,21 +123,21 @@ const RADIX_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// low-cardinality (`StreamingTwoLevel`) vs high-cardinality (`DirectRadix`).
 const CARDINALITY_SAMPLE_ROWS: usize = 4_096;
 
-/// Distinct-key ratio threshold (`distinct / rows >= 15 / 100`) above which the
+/// Distinct-key ratio threshold (`distinct / rows >= 35 / 100`) above which the
 /// hub routes execution through the Direct 256-Bucket Radix Engine instead of
 /// building giant Partial hash tables.
-const HIGH_CARD_NUMERATOR: usize = 15;
-const HIGH_CARD_DENOMINATOR: usize = 100;
+const DIRECT_RADIX_MIN_DISTINCT_NUMERATOR: usize = 35;
+const DIRECT_RADIX_MIN_DISTINCT_DENOMINATOR: usize = 100;
 
 /// Per-bucket row flush threshold in [`DirectRadixScatterTable`].
-const DIRECT_BUCKET_FLUSH_ROWS: usize = 1_024;
+const DIRECT_BUCKET_FLUSH_ROWS: usize = 4_096;
 
 /// Per-bucket byte flush threshold in [`DirectRadixScatterTable`].
-const DIRECT_BUCKET_FLUSH_BYTES: usize = 64 * 1024;
+const DIRECT_BUCKET_FLUSH_BYTES: usize = 256 * 1024;
 
 /// Maximum staging bytes held by one worker across all radix buckets before
 /// flushing the largest staged buckets to shared hub buckets.
-const WORKER_MAX_STAGING_BYTES: usize = 4 * 1024 * 1024;
+const DIRECT_WORKER_MAX_STAGING_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum rows scattered in a single pass before checking worker staging
 /// budgets and flushing completed buckets.
@@ -227,7 +227,12 @@ pub(super) fn can_use_direct_radix_engine(
     if final_agg.filter_expr().iter().any(Option::is_some) {
         return false;
     }
-    supports_direct_radix_schema(partial_agg.input.schema().as_ref())
+    let raw_schema = partial_agg.input.schema();
+    // Restrict DirectRadix to fixed-width schemas (primitive, temporal,
+    // boolean, FixedSizeBinary) so Phase 1 never copies multi-gigabyte raw
+    // variable-length string/binary payloads before aggregating.
+    is_fixed_width_schema(raw_schema.as_ref())
+        && supports_direct_radix_schema(raw_schema.as_ref())
 }
 
 /// Builds a synthetic `SinglePartitioned` [`AggregateExec`] matching
@@ -1622,8 +1627,10 @@ async fn run_adaptive_worker(
             }
             counted += take_rows;
         }
-        let is_high_card = seen.len().saturating_mul(HIGH_CARD_DENOMINATOR)
-            >= counted.saturating_mul(HIGH_CARD_NUMERATOR);
+        let is_high_card = seen
+            .len()
+            .saturating_mul(DIRECT_RADIX_MIN_DISTINCT_DENOMINATOR)
+            >= counted.saturating_mul(DIRECT_RADIX_MIN_DISTINCT_NUMERATOR);
         let chosen = if is_high_card {
             HubExecutionMode::DirectRadix
         } else {
@@ -1700,7 +1707,7 @@ async fn run_adaptive_worker(
             let mut hashes_buf: Vec<u64> = Vec::new();
             let mut mixed_hashes_buf: Vec<u64> = Vec::new();
             let mut bucket_ids_buf: Vec<u32> = Vec::new();
-            let mut max_staging_bytes = WORKER_MAX_STAGING_BYTES;
+            let mut max_staging_bytes = DIRECT_WORKER_MAX_STAGING_BYTES;
             let mut max_slice_rows = DIRECT_SCATTER_SLICE_ROWS;
 
             for pb in initial_batches {
@@ -2393,7 +2400,10 @@ pub(crate) struct TwoLevelFinalHashAggregateStream {
     baseline_metrics: BaselineMetrics,
     spill_metrics: SpillMetrics,
     hub_spill_manager: SpillManager,
-    reservation: MemoryReservation,
+    /// Lazily registered on first use (when streaming merge starts or after
+    /// Direct Radix Phase 1 finishes) so sleeping Phase 2 consumers never
+    /// dilute `FairSpillPool`'s per-consumer share during Phase 1 scatter.
+    reservation: Option<MemoryReservation>,
     can_spill: bool,
     rx: DistributionReceiver<QueuedChunk>,
     fatal_error: Arc<Mutex<Option<DataFusionError>>>,
@@ -2466,10 +2476,6 @@ impl TwoLevelFinalHashAggregateStream {
         let hub_spill_manager = hub.spill_manager(partition);
         let fatal_error = hub.fatal_error();
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
-        let reservation =
-            MemoryConsumer::new(format!("TwoLevelFinalHashAggregateStream[{partition}]"))
-                .with_can_spill(can_spill)
-                .register(context.memory_pool());
         let cancel_guard = ConsumerCancelGuard {
             hub,
             plan_hub_slot: Arc::clone(&final_agg.two_level_hub),
@@ -2490,12 +2496,31 @@ impl TwoLevelFinalHashAggregateStream {
             baseline_metrics,
             spill_metrics,
             hub_spill_manager,
-            reservation,
+            reservation: None,
             can_spill,
             rx,
             fatal_error,
             cancel_guard,
         })
+    }
+
+    /// Lazily registers this stream's [`MemoryReservation`] on first use.
+    fn reservation_mut(&mut self) -> &mut MemoryReservation {
+        self.reservation.get_or_insert_with(|| {
+            MemoryConsumer::new(format!(
+                "TwoLevelFinalHashAggregateStream[{}]",
+                self.partition
+            ))
+            .with_can_spill(self.can_spill)
+            .register(self.context.memory_pool())
+        })
+    }
+
+    /// Frees and unregisters this stream's [`MemoryReservation`] if registered.
+    fn free_reservation(&mut self) {
+        if let Some(res) = self.reservation.take() {
+            res.free();
+        }
     }
 
     /// Converts this stream into a [`SendableRecordBatchStream`].
@@ -2647,7 +2672,7 @@ impl TwoLevelFinalHashAggregateStream {
                 if mode == Some(HubExecutionMode::DirectRadix) {
                     self.run_direct_radix_phase2(direct_state, &mut emitter)
                         .await?;
-                    self.reservation.free();
+                    self.free_reservation();
                     self.cancel_guard.mark_completed();
                     return Ok(());
                 }
@@ -2725,7 +2750,7 @@ impl TwoLevelFinalHashAggregateStream {
                                 spilled_hashes_buf.shrink_to_fit();
                                 let state_batch = hash_table.take_state_batch()?;
                                 mode = FinalMergeMode::Radix(RadixPartitionState::new());
-                                self.reservation.try_resize(0)?;
+                                self.reservation_mut().try_resize(0)?;
                                 if let (FinalMergeMode::Radix(rs), Some(state_batch)) =
                                     (&mut mode, state_batch)
                                 {
@@ -2803,7 +2828,7 @@ impl TwoLevelFinalHashAggregateStream {
                                         mode = FinalMergeMode::Radix(
                                             RadixPartitionState::new(),
                                         );
-                                        self.reservation.try_resize(0)?;
+                                        self.reservation_mut().try_resize(0)?;
                                         if let (
                                             FinalMergeMode::Radix(rs),
                                             Some(state_batch),
@@ -2835,7 +2860,7 @@ impl TwoLevelFinalHashAggregateStream {
             }
 
             if !received_any_rows {
-                self.reservation.free();
+                self.free_reservation();
                 self.cancel_guard.mark_completed();
                 return Ok(());
             }
@@ -2857,7 +2882,9 @@ impl TwoLevelFinalHashAggregateStream {
                     let timer = elapsed_compute.timer();
                     self.flush_radix_staging(&mut radix_state)?;
                     radix_state.release_ingestion_scratch();
-                    let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+                    let _ = self
+                        .reservation_mut()
+                        .try_resize(radix_state.reserved_bytes());
                     timer.done();
 
                     self.process_and_emit_radix_buckets(radix_state, &mut emitter)
@@ -2865,7 +2892,7 @@ impl TwoLevelFinalHashAggregateStream {
                 }
             }
 
-            self.reservation.free();
+            self.free_reservation();
             self.cancel_guard.mark_completed();
             Ok(())
         })
@@ -2949,7 +2976,7 @@ impl TwoLevelFinalHashAggregateStream {
         if radix_state.staging_rows >= RADIX_STAGING_TARGET_ROWS
             || radix_state.staging_bytes >= RADIX_STAGING_MAX_BYTES
             || self
-                .reservation
+                .reservation_mut()
                 .try_resize(radix_state.reserved_bytes())
                 .is_err()
         {
@@ -3116,7 +3143,7 @@ impl TwoLevelFinalHashAggregateStream {
     ) -> Result<()> {
         loop {
             let needed = radix_state.reserved_bytes().saturating_add(extra_bytes);
-            match self.reservation.try_resize(needed) {
+            match self.reservation_mut().try_resize(needed) {
                 Ok(()) => return Ok(()),
                 Err(DataFusionError::ResourcesExhausted(err)) => {
                     if !self.can_spill {
@@ -3158,7 +3185,9 @@ impl TwoLevelFinalHashAggregateStream {
                 radix_state.spill_bucket_mem_batches(&self.hub_spill_manager, i)?;
             }
         }
-        let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+        let _ = self
+            .reservation_mut()
+            .try_resize(radix_state.reserved_bytes());
         Ok(())
     }
 
@@ -3237,7 +3266,9 @@ impl TwoLevelFinalHashAggregateStream {
                     emitter,
                 )
                 .await?;
-                let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+                let _ = self
+                    .reservation_mut()
+                    .try_resize(radix_state.reserved_bytes());
                 // `hash_table` was consumed by spill replay; next bucket will
                 // create a fresh table.
             } else {
@@ -3280,7 +3311,7 @@ impl TwoLevelFinalHashAggregateStream {
         let Some(full_batch) = hash_table.emit_all_and_reset()? else {
             let table_mem = hash_table.memory_size();
             let _ = self
-                .reservation
+                .reservation_mut()
                 .try_resize(radix_state.reserved_bytes().saturating_add(table_mem));
             timer.done();
             return Ok(Some(hash_table));
@@ -3315,7 +3346,9 @@ impl TwoLevelFinalHashAggregateStream {
                             offset += len;
                         }
                         drop(full_batch);
-                        let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+                        let _ = self
+                            .reservation_mut()
+                            .try_resize(radix_state.reserved_bytes());
                         return Ok(None);
                     }
                     Err(e @ DataFusionError::ResourcesExhausted(_)) => {
@@ -3333,7 +3366,8 @@ impl TwoLevelFinalHashAggregateStream {
                         let mut output =
                             spill_ctx.spill_output(Arc::clone(&self.schema), slices)?;
                         drop(full_batch);
-                        self.reservation.try_resize(radix_state.reserved_bytes())?;
+                        self.reservation_mut()
+                            .try_resize(radix_state.reserved_bytes())?;
                         timer.done();
 
                         while let Some(batch) = output.next().await.transpose()? {
@@ -3364,7 +3398,7 @@ impl TwoLevelFinalHashAggregateStream {
         drop(full_batch);
 
         let _ = self
-            .reservation
+            .reservation_mut()
             .try_resize(radix_state.reserved_bytes().saturating_add(table_mem));
         Ok(Some(hash_table))
     }
@@ -3394,7 +3428,7 @@ impl TwoLevelFinalHashAggregateStream {
                     spill_ctx.sort_and_spill(state_batch)?;
                     let post_spill =
                         Self::reservation_size_for_table(hash_table, Some(spill_ctx));
-                    let _ = self.reservation.try_resize(
+                    let _ = self.reservation_mut().try_resize(
                         radix_state.reserved_bytes().saturating_add(post_spill),
                     );
                     Ok(())
@@ -3421,7 +3455,7 @@ impl TwoLevelFinalHashAggregateStream {
         let needed =
             Self::reservation_size_for_table(hash_table, spill_context.as_deref())
                 .saturating_add(scratch_bytes);
-        match self.reservation.try_resize(needed) {
+        match self.reservation_mut().try_resize(needed) {
             Ok(()) => Ok(()),
             Err(DataFusionError::ResourcesExhausted(err)) => {
                 if let Some(spill_ctx) = spill_context.as_mut()
@@ -3435,7 +3469,7 @@ impl TwoLevelFinalHashAggregateStream {
                     let post_spill =
                         Self::reservation_size_for_table(hash_table, Some(spill_ctx))
                             .saturating_add(scratch_bytes);
-                    let _ = self.reservation.try_resize(post_spill);
+                    let _ = self.reservation_mut().try_resize(post_spill);
                     Ok(())
                 } else {
                     Err(DataFusionError::ResourcesExhausted(err))
@@ -3466,11 +3500,12 @@ impl TwoLevelFinalHashAggregateStream {
             spill_ctx.sort_and_spill(state_batch)?;
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
-            self.reservation.try_resize(base_reserved_bytes)?;
+            self.reservation_mut().try_resize(base_reserved_bytes)?;
+            let replay_res = self.reservation_mut().new_empty();
             let mut merged = spill_ctx.into_replay_stream(
                 &self.baseline_metrics,
                 metrics,
-                self.reservation.new_empty(),
+                replay_res,
             )?;
             timer.done();
 
@@ -3489,12 +3524,12 @@ impl TwoLevelFinalHashAggregateStream {
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already
                 // resets to `base_reserved_bytes`.
-                self.reservation.try_resize(base_reserved_bytes)?;
+                self.reservation_mut().try_resize(base_reserved_bytes)?;
                 return Ok(());
             };
 
             let needed = base_reserved_bytes.saturating_add(hash_table.memory_size());
-            match self.reservation.try_resize(needed) {
+            match self.reservation_mut().try_resize(needed) {
                 Ok(()) => {}
                 // The materialized output is bigger than the table was. Write
                 // it to disk and stream it back instead of failing the query.
@@ -3511,7 +3546,7 @@ impl TwoLevelFinalHashAggregateStream {
                         std::iter::once(Ok(batch)).chain(remaining),
                     )?;
                     drop(hash_table);
-                    self.reservation.try_resize(base_reserved_bytes)?;
+                    self.reservation_mut().try_resize(base_reserved_bytes)?;
                     timer.done();
 
                     while let Some(batch) = output.next().await.transpose()? {
@@ -3685,7 +3720,7 @@ impl TwoLevelFinalHashAggregateStream {
                         spill_context.as_deref(),
                     )
                     .saturating_add(hash_scratch_bytes);
-                    let _ = self.reservation.try_resize(post_drop);
+                    let _ = self.reservation_mut().try_resize(post_drop);
                     timer.done();
                 }
                 spilled_hashes_buf.clear();
@@ -3694,7 +3729,7 @@ impl TwoLevelFinalHashAggregateStream {
                     &hash_table,
                     spill_context.as_deref(),
                 );
-                let _ = self.reservation.try_resize(post_replay);
+                let _ = self.reservation_mut().try_resize(post_replay);
             }
 
             if spill_context.as_ref().is_some_and(|ctx| ctx.has_spills()) {
@@ -3707,11 +3742,12 @@ impl TwoLevelFinalHashAggregateStream {
                 let metrics =
                     ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
                 drop(hash_table);
-                self.reservation.try_resize(0)?;
+                self.reservation_mut().try_resize(0)?;
+                let replay_res = self.reservation_mut().new_empty();
                 let mut merged = spill_ctx.into_replay_stream(
                     &self.baseline_metrics,
                     metrics,
-                    self.reservation.new_empty(),
+                    replay_res,
                 )?;
                 timer.done();
 
@@ -3732,7 +3768,7 @@ impl TwoLevelFinalHashAggregateStream {
         }
 
         drop(reusable_table);
-        self.reservation.free();
+        self.free_reservation();
         Ok(())
     }
 
@@ -3751,7 +3787,7 @@ impl TwoLevelFinalHashAggregateStream {
             Self::reservation_size_for_single_table(hash_table, spill_context.as_deref())
                 .saturating_add(extra_bytes);
         loop {
-            match self.reservation.try_resize(table_needed) {
+            match self.reservation_mut().try_resize(table_needed) {
                 Ok(()) => return Ok(()),
                 Err(DataFusionError::ResourcesExhausted(err)) => {
                     if direct_state
@@ -3772,7 +3808,7 @@ impl TwoLevelFinalHashAggregateStream {
                             Some(spill_ctx),
                         )
                         .saturating_add(extra_bytes);
-                        let _ = self.reservation.try_resize(post_spill);
+                        let _ = self.reservation_mut().try_resize(post_spill);
                         return Ok(());
                     }
                     return Err(DataFusionError::ResourcesExhausted(err));
@@ -3798,7 +3834,7 @@ impl TwoLevelFinalHashAggregateStream {
 
         let Some(full_batch) = hash_table.emit_all_and_reset()? else {
             let table_mem = hash_table.memory_size();
-            let _ = self.reservation.try_resize(table_mem);
+            let _ = self.reservation_mut().try_resize(table_mem);
             timer.done();
             return Ok(Some(hash_table));
         };
@@ -3809,7 +3845,7 @@ impl TwoLevelFinalHashAggregateStream {
 
         let mut fit_with_table = false;
         loop {
-            match self.reservation.try_resize(needed_with_table) {
+            match self.reservation_mut().try_resize(needed_with_table) {
                 Ok(()) => {
                     fit_with_table = true;
                     break;
@@ -3839,13 +3875,13 @@ impl TwoLevelFinalHashAggregateStream {
                 offset += len;
             }
             drop(full_batch);
-            let _ = self.reservation.try_resize(table_mem);
+            let _ = self.reservation_mut().try_resize(table_mem);
             return Ok(Some(hash_table));
         }
 
         // Drop warm table capacity first to see if materialized output fits alone.
         drop(hash_table);
-        match self.reservation.try_resize(output_bytes) {
+        match self.reservation_mut().try_resize(output_bytes) {
             Ok(()) => {
                 timer.done();
                 let num_rows = full_batch.num_rows();
@@ -3859,7 +3895,7 @@ impl TwoLevelFinalHashAggregateStream {
                     offset += len;
                 }
                 drop(full_batch);
-                let _ = self.reservation.try_resize(0);
+                let _ = self.reservation_mut().try_resize(0);
                 Ok(None)
             }
             Err(e @ DataFusionError::ResourcesExhausted(_)) => {
@@ -3877,7 +3913,7 @@ impl TwoLevelFinalHashAggregateStream {
                 let mut output =
                     spill_ctx.spill_output(Arc::clone(&self.schema), slices)?;
                 drop(full_batch);
-                self.reservation.try_resize(0)?;
+                self.reservation_mut().try_resize(0)?;
                 timer.done();
 
                 while let Some(batch) = output.next().await.transpose()? {
@@ -6374,7 +6410,7 @@ mod tests {
         ]));
 
         // 4 workers × 8,192 rows = 32,768 rows across 10,000 distinct (k1, k2) pairs
-        // (distinct ratio > 0.15 => DirectRadix mode).
+        // (distinct ratio > 0.35 => DirectRadix mode).
         let mut expected: HashMap<(i64, i32), (i64, i64, i64, i64)> = HashMap::new();
         let mut partitions = Vec::new();
         for p in 0..4usize {
@@ -6659,7 +6695,9 @@ mod tests {
         let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
         let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
-        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        // Variable-width Utf8View schemas bypass DirectRadix and stay on the
+        // streaming two-level path while still producing exact fused Top-K results.
+        assert_eq!(mode, None);
 
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
         for batches in results {
@@ -6694,46 +6732,53 @@ mod tests {
 
     #[tokio::test]
     async fn test_direct_radix_high_card_mixed_key_and_count_distinct() -> Result<()> {
+        use arrow::array::FixedSizeBinaryArray;
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("uid", DataType::Int64, false),
-            Field::new("phrase", DataType::Utf8View, true),
+            Field::new("tag", DataType::FixedSizeBinary(16), true),
             Field::new("item", DataType::Int64, true),
         ]));
 
-        let mut expected: HashMap<(i64, Option<String>), HashSet<i64>> = HashMap::new();
+        let mut expected: HashMap<(i64, Option<[u8; 16]>), HashSet<i64>> = HashMap::new();
         let mut partitions = Vec::new();
         for p in 0..2usize {
             let mut uids = Vec::with_capacity(6_000);
-            let mut phrases = Vec::with_capacity(6_000);
+            let mut tags: Vec<Option<[u8; 16]>> = Vec::with_capacity(6_000);
             let mut items = Vec::with_capacity(6_000);
             for r in 0..6_000usize {
                 let g = (p * 1_000 + r) % 4_500;
                 let uid = g as i64;
-                let phrase = if g % 23 == 0 {
+                let tag = if g % 23 == 0 {
                     None
-                } else if g % 2 == 0 {
-                    Some(format!("p{g}"))
                 } else {
-                    Some(format!("search-phrase-number-{g:06}"))
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&(g as u64).to_le_bytes());
+                    buf[8..].copy_from_slice(&((g as u64) ^ 0x55AA_55AA).to_le_bytes());
+                    Some(buf)
                 };
                 let item = if r % 13 == 0 {
                     None
                 } else {
                     Some(((r + p * 7) % 11) as i64)
                 };
-                let set = expected.entry((uid, phrase.clone())).or_default();
+                let set = expected.entry((uid, tag)).or_default();
                 if let Some(it) = item {
                     set.insert(it);
                 }
                 uids.push(uid);
-                phrases.push(phrase);
+                tags.push(tag);
                 items.push(item);
             }
+            let tag_arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                tags.into_iter(),
+                16,
+            )?;
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![
                     Arc::new(Int64Array::from(uids)),
-                    Arc::new(StringViewArray::from_iter(phrases)),
+                    Arc::new(tag_arr),
                     Arc::new(Int64Array::from(items)),
                 ],
             )?;
@@ -6744,7 +6789,7 @@ mod tests {
             TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
         let partial_gb = PhysicalGroupBy::new_single(vec![
             (col("uid", &schema)?, "uid".to_string()),
-            (col("phrase", &schema)?, "phrase".to_string()),
+            (col("tag", &schema)?, "tag".to_string()),
         ]);
         let count_distinct = Arc::new(
             AggregateExprBuilder::new(count_udaf(), vec![col("item", &schema)?])
@@ -6764,11 +6809,11 @@ mod tests {
         let ps = partial.schema();
         let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
             partial,
-            Partitioning::Hash(vec![col("uid", &ps)?, col("phrase", &ps)?], 4),
+            Partitioning::Hash(vec![col("uid", &ps)?, col("tag", &ps)?], 4),
         )?);
         let final_gb = PhysicalGroupBy::new_single(vec![
             (col("uid", &ps)?, "uid".to_string()),
-            (col("phrase", &ps)?, "phrase".to_string()),
+            (col("tag", &ps)?, "tag".to_string()),
         ]);
         let final_agg = Arc::new(AggregateExec::try_new(
             AggregateMode::FinalPartitioned,
@@ -6788,23 +6833,25 @@ mod tests {
         let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
         assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
 
-        let mut actual: HashMap<(i64, Option<String>), i64> = HashMap::new();
+        let mut actual: HashMap<(i64, Option<[u8; 16]>), i64> = HashMap::new();
         for batches in results {
             for b in batches {
                 let uids = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
-                let phrases = b
+                let tags = b
                     .column(1)
                     .as_any()
-                    .downcast_ref::<StringViewArray>()
+                    .downcast_ref::<FixedSizeBinaryArray>()
                     .unwrap();
                 let cds = b.column(2).as_primitive::<arrow::datatypes::Int64Type>();
                 for i in 0..b.num_rows() {
-                    let ph = if phrases.is_null(i) {
+                    let tag = if tags.is_null(i) {
                         None
                     } else {
-                        Some(phrases.value(i).to_string())
+                        let mut buf = [0u8; 16];
+                        buf.copy_from_slice(tags.value(i));
+                        Some(buf)
                     };
-                    let prev = actual.insert((uids.value(i), ph), cds.value(i));
+                    let prev = actual.insert((uids.value(i), tag), cds.value(i));
                     assert!(prev.is_none());
                 }
             }
@@ -6971,7 +7018,7 @@ mod tests {
             Field::new("v", DataType::Int64, false),
         ]));
 
-        // 2 workers × 8,192 rows with only 32 distinct keys (ratio = 0.0039 < 0.15)
+        // 2 workers × 8,192 rows with 800 distinct keys (ratio = 0.195 < 0.35)
         // => MUST stay on `StreamingTwoLevel`.
         let mut expected: HashMap<i64, i64> = HashMap::new();
         let mut partitions = Vec::new();
@@ -6979,7 +7026,7 @@ mod tests {
             let mut ks = Vec::with_capacity(8_192);
             let mut vs = Vec::with_capacity(8_192);
             for r in 0..8_192usize {
-                let k = (r % 32) as i64;
+                let k = (r % 800) as i64;
                 let v = (p as i64) + 1;
                 *expected.entry(k).or_insert(0) += v;
                 ks.push(k);
@@ -7055,34 +7102,33 @@ mod tests {
     #[tokio::test]
     async fn test_direct_radix_tight_fair_spill_pool_spills_and_releases_all()
     -> Result<()> {
+        use arrow::array::FixedSizeBinaryArray;
+
         let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Utf8View, false),
+            Field::new("k", DataType::FixedSizeBinary(64), false),
             Field::new("v", DataType::Int64, false),
         ]));
 
-        let mut expected: HashMap<String, i64> = HashMap::new();
+        let mut expected: HashMap<[u8; 64], i64> = HashMap::new();
         let mut partitions = Vec::new();
         for p in 0..2usize {
             let mut part_batches = Vec::new();
             for b in 0..4usize {
-                let mut ks = Vec::with_capacity(2_048);
+                let mut ks: Vec<[u8; 64]> = Vec::with_capacity(2_048);
                 let mut vs = Vec::with_capacity(2_048);
                 for r in 0..2_048usize {
                     let id = (p * 4_000 + b * 2_048 + r) % 12_000;
-                    let k = format!(
-                        "https://spill.example.org/direct-radix/long-key-payload/{id:08}"
-                    );
+                    let mut k = [0u8; 64];
+                    k[..8].copy_from_slice(&(id as u64).to_le_bytes());
                     let v = (id as i64) + 1;
-                    *expected.entry(k.clone()).or_insert(0) += v;
+                    *expected.entry(k).or_insert(0) += v;
                     ks.push(k);
                     vs.push(v);
                 }
+                let k_arr = FixedSizeBinaryArray::try_from_iter(ks.iter())?;
                 part_batches.push(RecordBatch::try_new(
                     Arc::clone(&schema),
-                    vec![
-                        Arc::new(StringViewArray::from(ks)),
-                        Arc::new(Int64Array::from(vs)),
-                    ],
+                    vec![Arc::new(k_arr), Arc::new(Int64Array::from(vs))],
                 )?);
             }
             partitions.push(part_batches);
@@ -7140,17 +7186,19 @@ mod tests {
             "expected DirectRadix to spill under tight FairSpillPool, got spill_count={spill_count}"
         );
 
-        let mut actual: HashMap<String, i64> = HashMap::new();
+        let mut actual: HashMap<[u8; 64], i64> = HashMap::new();
         for batches in results {
             for b in batches {
                 let ks = b
                     .column(0)
                     .as_any()
-                    .downcast_ref::<StringViewArray>()
+                    .downcast_ref::<FixedSizeBinaryArray>()
                     .unwrap();
                 let ss = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
                 for i in 0..b.num_rows() {
-                    let prev = actual.insert(ks.value(i).to_string(), ss.value(i));
+                    let mut buf = [0u8; 64];
+                    buf.copy_from_slice(ks.value(i));
+                    let prev = actual.insert(buf, ss.value(i));
                     assert!(prev.is_none());
                 }
             }
@@ -7724,6 +7772,107 @@ mod tests {
         assert!(res.is_err());
         // Remaining 2 chunks in `taken.mem_chunks` must have been automatically
         // released by `DirectAccountedChunk::drop`.
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_direct_radix_lazy_final_reservation_avoids_phase1_fair_spill_starvation()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        // 2 workers × 16,384 distinct rows = 32,768 rows (~768 KiB scattered
+        // with hashes across 16 output partitions). With 16 sleeping Final
+        // streams, eager registration under a 4 MiB FairSpillPool would cap
+        // Phase 1 to 4 MiB / 17 = 240 KiB and force a spill storm. Lazy
+        // registration gives Phase 1 the full 4 MiB pool so spill_count == 0.
+        let mut expected: HashMap<i64, i64> = HashMap::new();
+        let mut partitions = Vec::new();
+        for p in 0..2usize {
+            let mut ks = Vec::with_capacity(16_384);
+            let mut vs = Vec::with_capacity(16_384);
+            for r in 0..16_384usize {
+                let k = (p * 16_384 + r) as i64;
+                let v = (k % 97) + 1;
+                expected.insert(k, v);
+                ks.push(k);
+                vs.push(v);
+            }
+            partitions.push(vec![RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?]);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_gb =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+        let sum_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("s")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_gb,
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let ps = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(vec![col("k", &ps)?], 16),
+        )?);
+        let final_gb =
+            PhysicalGroupBy::new_single(vec![(col("k", &ps)?, "k".to_string())]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_gb,
+            vec![sum_expr],
+            vec![None],
+            repart,
+            Arc::clone(&schema),
+        )?);
+
+        let pool = Arc::new(FairSpillPool::new(4 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 16).await?;
+        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        let spill_count = final_agg
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
+        assert_eq!(
+            spill_count, 0,
+            "Phase 1 should receive the full FairSpillPool share without spilling"
+        );
+
+        let mut actual: HashMap<i64, i64> = HashMap::new();
+        for batches in results {
+            for b in batches {
+                let ks = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let ss = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    let prev = actual.insert(ks.value(i), ss.value(i));
+                    assert!(prev.is_none());
+                }
+            }
+        }
+        assert_eq!(actual, expected);
         assert_eq!(pool.reserved(), 0);
         Ok(())
     }
