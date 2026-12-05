@@ -263,9 +263,7 @@ fn grow_direct_for_key<N: HashValue>(
                 if min_needed > DIRECT_INDEX_MAX_RANGE {
                     return false;
                 }
-                let new_len = min_needed
-                    .next_power_of_two()
-                    .min(DIRECT_INDEX_MAX_RANGE);
+                let new_len = min_needed.next_power_of_two().min(DIRECT_INDEX_MAX_RANGE);
                 if new_len > DIRECT_INDEX_UNCONDITIONAL_CAPACITY
                     && new_len
                         > num_groups.max(16).saturating_mul(DIRECT_INDEX_MAX_SPARSITY)
@@ -427,15 +425,16 @@ where
         if let PrimitiveGroupMap::Direct { base, slots } = &mut self.map {
             if arr.null_count() == 0 {
                 for (row_idx, &key) in arr.values().iter().enumerate() {
-                    let key_i128 = key
-                        .as_direct_index_key()
-                        .expect("Direct mode only active for SUPPORTS_DIRECT_INDEX types");
+                    let key_i128 = key.as_direct_index_key().expect(
+                        "Direct mode only active for SUPPORTS_DIRECT_INDEX types",
+                    );
                     if let Some(b) = *base {
                         let offset = key_i128 - b;
                         if offset >= 0 && offset < slots.len() as i128 {
                             // SAFETY: `offset` is non-negative and `< slots.len() as i128`,
                             // so `offset as usize` cannot truncate or go out of bounds.
-                            let slot = unsafe { slots.get_unchecked_mut(offset as usize) };
+                            let slot =
+                                unsafe { slots.get_unchecked_mut(offset as usize) };
                             let g = if *slot != DIRECT_INDEX_EMPTY {
                                 *slot as usize
                             } else {
@@ -449,7 +448,12 @@ where
                         }
                     }
 
-                    if grow_direct_for_key::<T::Native>(base, slots, key_i128, self.values.len()) {
+                    if grow_direct_for_key::<T::Native>(
+                        base,
+                        slots,
+                        key_i128,
+                        self.values.len(),
+                    ) {
                         let idx = (key_i128 - base.expect("base initialized")) as usize;
                         // SAFETY: `grow_direct_for_key` guarantees `idx < slots.len()`.
                         let slot = unsafe { slots.get_unchecked_mut(idx) };
@@ -503,7 +507,12 @@ where
                                 }
                             }
 
-                            if grow_direct_for_key::<T::Native>(base, slots, key_i128, self.values.len()) {
+                            if grow_direct_for_key::<T::Native>(
+                                base,
+                                slots,
+                                key_i128,
+                                self.values.len(),
+                            ) {
                                 let idx =
                                     (key_i128 - base.expect("base initialized")) as usize;
                                 // SAFETY: `grow_direct_for_key` guarantees `idx < slots.len()`.
@@ -566,18 +575,29 @@ where
         let PrimitiveGroupMap::Hash(map) = &mut self.map else {
             unreachable!("Direct mode returned above");
         };
-        for v in arr {
-            let group_id = match v {
-                None => *self.null_group.get_or_insert_with(|| {
-                    let group_id = self.values.len();
-                    self.values.push(Default::default());
-                    group_id
-                }),
-                Some(key) => {
-                    Self::intern_hash_key(map, &mut self.values, &self.random_state, key)
-                }
-            };
-            groups.push(group_id);
+        if arr.null_count() == 0 {
+            for &key in arr.values().iter() {
+                let group_id =
+                    Self::intern_hash_key(map, &mut self.values, &self.random_state, key);
+                groups.push(group_id);
+            }
+        } else {
+            for v in arr {
+                let group_id = match v {
+                    None => *self.null_group.get_or_insert_with(|| {
+                        let group_id = self.values.len();
+                        self.values.push(Default::default());
+                        group_id
+                    }),
+                    Some(key) => Self::intern_hash_key(
+                        map,
+                        &mut self.values,
+                        &self.random_state,
+                        key,
+                    ),
+                };
+                groups.push(group_id);
+            }
         }
         Ok(())
     }
@@ -649,7 +669,12 @@ where
                             continue;
                         }
 
-                        if grow_direct_for_key::<T::Native>(base, slots, key_i128, self.values.len()) {
+                        if grow_direct_for_key::<T::Native>(
+                            base,
+                            slots,
+                            key_i128,
+                            self.values.len(),
+                        ) {
                             let idx =
                                 (key_i128 - base.expect("base initialized")) as usize;
                             // SAFETY: `grow_direct_for_key` guarantees `idx < slots.len()`.
@@ -709,6 +734,20 @@ where
         let PrimitiveGroupMap::Hash(map) = &mut self.map else {
             unreachable!("Direct mode returned above");
         };
+        if arr.null_count() == 0 {
+            for &key in arr.values().iter() {
+                let group_id = Self::intern_limited_hash_key(
+                    map,
+                    &mut self.values,
+                    &self.random_state,
+                    key,
+                    max_groups,
+                    &mut has_skipped,
+                );
+                groups.push(group_id);
+            }
+            return Ok(has_skipped);
+        }
         for v in arr {
             let group_id = match v {
                 None => {
@@ -840,13 +879,12 @@ where
                                     let key_i128 = self.values[n]
                                         .as_direct_index_key()
                                         .expect("Direct mode key");
-                                    let anchored = if (0..slots.len() as i128)
-                                        .contains(&key_i128)
-                                    {
-                                        0
-                                    } else {
-                                        key_i128
-                                    };
+                                    let anchored =
+                                        if (0..slots.len() as i128).contains(&key_i128) {
+                                            0
+                                        } else {
+                                            key_i128
+                                        };
                                     *base = Some(anchored);
                                     let idx = (key_i128 - anchored) as usize;
                                     slots[idx] = 0;
@@ -1316,7 +1354,8 @@ mod tests {
         // Non-null `intern` path
         let mut gv = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
         let mut groups = Vec::new();
-        let arr: ArrayRef = Arc::new(Int64Array::from(vec![0, TWO_POW_32, 0, TWO_POW_32]));
+        let arr: ArrayRef =
+            Arc::new(Int64Array::from(vec![0, TWO_POW_32, 0, TWO_POW_32]));
         gv.intern(&[arr], &mut groups)?;
         assert_eq!(groups, vec![0, 1, 0, 1]);
         assert!(matches!(gv.map, PrimitiveGroupMap::Hash(_)));

@@ -452,8 +452,31 @@ fn hash_string_view_array_inner<
         }
     };
 
-    let hashes_and_views = hashes_buffer.iter_mut().zip(array.views().iter());
+    const PREFETCH_DISTANCE: usize = 16;
+    let views = array.views();
+    let hashes_and_views = hashes_buffer.iter_mut().zip(views.iter());
     for (i, (hash, &v)) in hashes_and_views.enumerate() {
+        if HAS_BUFFERS && let Some(&next_v) = views.get(i + PREFETCH_DISTANCE) {
+            let next_len = next_v as u32;
+            if next_len > 12 {
+                let next_bv = ByteView::from(next_v);
+                if let Some(buf) = buffers.get(next_bv.buffer_index as usize) {
+                    let off = next_bv.offset as usize;
+                    if off < buf.len() {
+                        #[cfg(target_arch = "x86_64")]
+                        // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                buf.as_ptr().add(off).cast::<i8>(),
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let _ = (buf, off);
+                    }
+                }
+            }
+        }
         if HAS_NULLS && array.is_null(i) {
             continue;
         }

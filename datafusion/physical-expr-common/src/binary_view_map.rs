@@ -149,10 +149,7 @@ fn prefetch_read<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
     unsafe {
-        std::arch::x86_64::_mm_prefetch(
-            ptr.cast::<i8>(),
-            std::arch::x86_64::_MM_HINT_T0,
-        );
+        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ptr;
@@ -295,9 +292,10 @@ where
     fn capacity(&self) -> usize {
         match self {
             Self::Single(table) => table.capacity(),
-            Self::TwoLevel { buckets, .. } => {
-                buckets.iter().map(hashbrown::hash_table::HashTable::capacity).sum()
-            }
+            Self::TwoLevel { buckets, .. } => buckets
+                .iter()
+                .map(hashbrown::hash_table::HashTable::capacity)
+                .sum(),
         }
     }
 
@@ -677,8 +675,11 @@ where
         // step 2: insert each value into the set, if not already present
         let values = values.as_byte_view::<B>();
 
-        // Get raw views buffer for direct comparison
+        // Get raw views buffer and data buffers for direct comparison and prefetching
         let input_views = values.views();
+        let data_buffers = values.data_buffers();
+        let has_data_buffers = !data_buffers.is_empty();
+        let has_nulls = values.null_count() != 0;
 
         // Ensure lengths are equivalent
         assert_eq!(values.len(), self.hashes_buffer.len());
@@ -687,13 +688,29 @@ where
             if let Some(&next_hash) = self.hashes_buffer.get(i + PREFETCH_DISTANCE) {
                 self.map.prefetch(next_hash);
             }
+            if has_data_buffers
+                && let Some(&next_view) = input_views.get(i + PREFETCH_DISTANCE)
+            {
+                let next_len = next_view as u32;
+                if next_len > 12 {
+                    let next_bv = ByteView::from(next_view);
+                    if let Some(buf) = data_buffers.get(next_bv.buffer_index as usize) {
+                        let off = next_bv.offset as usize;
+                        if off < buf.len() {
+                            // SAFETY: `off < buf.len()` ensures pointer is within `buf`.
+                            prefetch_read(unsafe { buf.as_ptr().add(off) });
+                        }
+                    }
+                }
+            }
 
             let view_u128 = input_views[i];
             let hash = self.hashes_buffer[i];
 
             // handle null value via validity bitmap check
-            if values.is_null(i) {
-                let maybe_payload = if let Some(&(payload, _offset)) = self.null.as_ref() {
+            if has_nulls && values.is_null(i) {
+                let maybe_payload = if let Some(&(payload, _offset)) = self.null.as_ref()
+                {
                     Some(payload)
                 } else if max_entries.is_some_and(|limit| self.views.len() >= limit) {
                     None
@@ -1488,14 +1505,23 @@ mod tests {
 
         // `keys` preserves exact values by index across inline, out-of-line, and NULL.
         let sampled = map
-            .keys([0, 1, TWO_LEVEL_THRESHOLD - 1, TWO_LEVEL_THRESHOLD, total_distinct])
+            .keys([
+                0,
+                1,
+                TWO_LEVEL_THRESHOLD - 1,
+                TWO_LEVEL_THRESHOLD,
+                total_distinct,
+            ])
             .unwrap();
         let sampled = sampled.as_string_view();
         assert_eq!(sampled.value(0), "k0");
         assert_eq!(sampled.value(1), "https://example.com/path/item-00000001");
         assert_eq!(
             sampled.value(2),
-            format!("https://example.com/path/item-{:08}", TWO_LEVEL_THRESHOLD - 1)
+            format!(
+                "https://example.com/path/item-{:08}",
+                TWO_LEVEL_THRESHOLD - 1
+            )
         );
         assert_eq!(sampled.value(3), format!("k{TWO_LEVEL_THRESHOLD}"));
         assert!(sampled.is_null(4));

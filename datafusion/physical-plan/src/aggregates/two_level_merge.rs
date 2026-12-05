@@ -21,7 +21,8 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use arrow::array::UInt32Array;
+use arrow::array::{ArrayRef, UInt32Array};
+use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow_select::take::take_record_batch;
@@ -46,20 +47,217 @@ use crate::repartition::distributor_channels::{
     DistributionReceiver, DistributionSender, channels as distributor_channels,
 };
 use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
-use crate::spill::SpillManager;
+use crate::spill::in_progress_spill_file::InProgressSpillFile;
+use crate::spill::{SpillManager, gc_view_arrays};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, SendableRecordBatchStream,
 };
 use datafusion_common_runtime::SpawnedTask;
 
-/// RAII wrapper holding a routed [`RecordBatch`] whose memory is accounted in
-/// the hub's per-partition queue [`MemoryReservation`].
+/// Number of radix sub-buckets per Final partition used in high-cardinality
+/// radix-partitioned merge mode (top 5 bits of the 64-bit repartition hash).
+///
+/// With `P = 16` Final partitions and `32` sub-buckets per partition, each
+/// sub-bucket holds `1 / 512` of the total distinct groups so the active
+/// `AggregateHashTable<FinalMarker>` stays L2/L3-cache resident during merge.
+const NUM_RADIX_SUB_BUCKETS: usize = 32;
+
+/// Bit shift extracting the top 5 bits of a 64-bit hash as a radix sub-bucket
+/// index (`0..NUM_RADIX_SUB_BUCKETS`), orthogonal to the low-bit partition
+/// routing `hash % num_output_partitions`.
+const SUB_BUCKET_SHIFT: u32 = 59;
+
+/// Per-partition group count at which [`TwoLevelFinalHashAggregateStream`]
+/// promotes from direct streaming merge into radix sub-bucketed merge.
+///
+/// Low- and medium-cardinality partitions stay in direct streaming mode with
+/// zero extra buffering; high-cardinality partitions promote once their single
+/// table outgrows L2/L3 cache.
+const DEFAULT_RADIX_PROMOTION_THRESHOLD: usize = 65_536;
+
+/// Target staged row count before scattering into [`NUM_RADIX_SUB_BUCKETS`]
+/// sub-buckets (`32 * 1024 = 32,768` rows -> ~1,024 rows per sub-bucket).
+const RADIX_STAGING_TARGET_ROWS: usize = NUM_RADIX_SUB_BUCKETS * 1024;
+
+/// Maximum staged byte size before forcing a radix scatter flush so wide
+/// variable-length string batches do not retain large shared buffers.
+const RADIX_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Computes radix sub-bucket indices (`0..NUM_RADIX_SUB_BUCKETS`) for every
+/// row of `batch` using [`REPARTITION_RANDOM_STATE`] so bucket assignment
+/// matches the precomputed sub-bucket tags attached by Partial workers.
+fn compute_sub_buckets(
+    batch: &RecordBatch,
+    group_col_indices: &[usize],
+    hashes_buffer: &mut Vec<u64>,
+) -> Result<Vec<u8>> {
+    let num_rows = batch.num_rows();
+    let group_arrays: Vec<_> = group_col_indices
+        .iter()
+        .map(|&idx| Arc::clone(batch.column(idx)))
+        .collect();
+    hashes_buffer.clear();
+    hashes_buffer.resize(num_rows, 0);
+    create_hashes(
+        &group_arrays,
+        REPARTITION_RANDOM_STATE.random_state(),
+        hashes_buffer,
+    )?;
+    let mut sub_buckets = Vec::with_capacity(num_rows);
+    for &h in hashes_buffer.iter() {
+        sub_buckets.push((h >> SUB_BUCKET_SHIFT) as u8);
+    }
+    Ok(sub_buckets)
+}
+
+/// One radix sub-bucket buffered by [`TwoLevelFinalHashAggregateStream`] in
+/// high-cardinality radix mode.
+#[derive(Default)]
+struct RadixSubBucket {
+    /// In-memory batches paired with their accounted byte size.
+    mem_batches: Vec<(RecordBatch, usize)>,
+    /// Exact sum of accounted byte sizes across `mem_batches`.
+    mem_bytes: usize,
+    /// Single reusable in-progress spill file created lazily on first eviction
+    /// and finalized once before reading at EOF, bounding open spill files to
+    /// at most one per sub-bucket regardless of eviction count.
+    spill_writer: Option<InProgressSpillFile>,
+}
+
+impl RadixSubBucket {
+    fn is_empty(&self) -> bool {
+        self.mem_batches.is_empty() && self.spill_writer.is_none()
+    }
+
+    /// Appends `batch` to this sub-bucket's single reusable spill file,
+    /// creating it lazily on first spill.
+    fn append_spill_batch(
+        &mut self,
+        spill_manager: &SpillManager,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        if self.spill_writer.is_none() {
+            self.spill_writer =
+                Some(spill_manager.create_in_progress_file("TwoLevelRadixSubBucket")?);
+        }
+        self.spill_writer
+            .as_mut()
+            .expect("spill_writer initialized above")
+            .append_batch(batch)?;
+        Ok(())
+    }
+}
+
+/// Per-partition radix buffering state active after a Final partition promotes
+/// past `radix_promotion_threshold`.
+struct RadixPartitionState {
+    staging_batches: Vec<RecordBatch>,
+    staging_sub_buckets: Vec<Vec<u8>>,
+    staging_rows: usize,
+    staging_bytes: usize,
+    buckets: Vec<RadixSubBucket>,
+    total_bucket_bytes: usize,
+    hashes_buffer: Vec<u64>,
+}
+
+impl RadixPartitionState {
+    fn new() -> Self {
+        let mut buckets = Vec::with_capacity(NUM_RADIX_SUB_BUCKETS);
+        for _ in 0..NUM_RADIX_SUB_BUCKETS {
+            buckets.push(RadixSubBucket::default());
+        }
+        Self {
+            staging_batches: Vec::new(),
+            staging_sub_buckets: Vec::new(),
+            staging_rows: 0,
+            staging_bytes: 0,
+            buckets,
+            total_bucket_bytes: 0,
+            hashes_buffer: Vec::new(),
+        }
+    }
+
+    /// Returns the total accounted memory held by staging buffers, buffered
+    /// sub-buckets, hash scratch, and persistent container capacities.
+    #[inline]
+    fn reserved_bytes(&self) -> usize {
+        let bucket_vec_bytes: usize = self
+            .buckets
+            .iter()
+            .map(|b| {
+                b.mem_batches
+                    .capacity()
+                    .saturating_mul(size_of::<(RecordBatch, usize)>())
+            })
+            .sum();
+        self.staging_bytes
+            .saturating_add(self.total_bucket_bytes)
+            .saturating_add(
+                self.hashes_buffer
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(
+                self.staging_batches
+                    .capacity()
+                    .saturating_mul(size_of::<RecordBatch>()),
+            )
+            .saturating_add(
+                self.staging_sub_buckets
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<u8>>()),
+            )
+            .saturating_add(
+                self.buckets
+                    .capacity()
+                    .saturating_mul(size_of::<RadixSubBucket>()),
+            )
+            .saturating_add(bucket_vec_bytes)
+    }
+
+    /// Releases ingestion-only scratch buffers (`hashes_buffer` and staging
+    /// containers) once input ingestion reaches EOF.
+    fn release_ingestion_scratch(&mut self) {
+        self.hashes_buffer = Vec::new();
+        self.staging_batches = Vec::new();
+        self.staging_sub_buckets = Vec::new();
+        self.staging_rows = 0;
+        self.staging_bytes = 0;
+    }
+
+    /// Spills all in-memory batches of `bucket_idx` into its reusable spill
+    /// file and releases both batch memory and container capacity.
+    fn spill_bucket_mem_batches(
+        &mut self,
+        spill_manager: &SpillManager,
+        bucket_idx: usize,
+    ) -> Result<()> {
+        let bucket = &mut self.buckets[bucket_idx];
+        let mem_batches = std::mem::take(&mut bucket.mem_batches);
+        let freed = bucket.mem_bytes;
+        bucket.mem_bytes = 0;
+        self.total_bucket_bytes = self.total_bucket_bytes.saturating_sub(freed);
+
+        for (batch, _) in mem_batches {
+            bucket.append_spill_batch(spill_manager, &batch)?;
+        }
+        Ok(())
+    }
+}
+
+/// RAII wrapper holding a routed [`RecordBatch`] and its precomputed radix
+/// sub-bucket tags whose memory is accounted in the hub's per-partition queue
+/// [`MemoryReservation`].
 ///
 /// Dropping this wrapper (whether on normal dequeue, channel close, error, or
 /// cancellation) always releases its reserved bytes back to the pool.
 struct AccountedChunk {
     batch: Option<RecordBatch>,
+    sub_buckets: Vec<u8>,
     reserved_bytes: usize,
     reservation: Arc<Mutex<MemoryReservation>>,
 }
@@ -67,11 +265,13 @@ struct AccountedChunk {
 impl AccountedChunk {
     fn new(
         batch: RecordBatch,
+        sub_buckets: Vec<u8>,
         reserved_bytes: usize,
         reservation: Arc<Mutex<MemoryReservation>>,
     ) -> Self {
         Self {
             batch: Some(batch),
+            sub_buckets,
             reserved_bytes,
             reservation,
         }
@@ -81,6 +281,15 @@ impl AccountedChunk {
         self.batch
             .take()
             .expect("AccountedChunk inner batch already taken")
+    }
+
+    fn take_batch_and_sub_buckets(&mut self) -> (RecordBatch, Vec<u8>) {
+        let batch = self
+            .batch
+            .take()
+            .expect("AccountedChunk inner batch already taken");
+        let sub_buckets = std::mem::take(&mut self.sub_buckets);
+        (batch, sub_buckets)
     }
 
     fn release(mut self) {
@@ -336,10 +545,7 @@ impl TwoLevelMergeHub {
 
     /// Detaches this hub from `plan_hub_slot` (if it is still installed there)
     /// and cancels all workers and unclaimed receivers.
-    fn cancel_and_detach(
-        self: &Arc<Self>,
-        plan_hub_slot: &Mutex<Option<Arc<Self>>>,
-    ) {
+    fn cancel_and_detach(self: &Arc<Self>, plan_hub_slot: &Mutex<Option<Arc<Self>>>) {
         {
             let mut slot = plan_hub_slot.lock();
             if slot.as_ref().is_some_and(|h| Arc::ptr_eq(h, self)) {
@@ -460,6 +666,7 @@ async fn run_partial_worker(
     let num_parts_u64 = num_output_partitions as u64;
     let mut hashes_buffer: Vec<u64> = Vec::new();
     let mut part_indices: Vec<Vec<u32>> = vec![Vec::new(); num_output_partitions];
+    let mut part_sub_buckets: Vec<Vec<u8>> = vec![Vec::new(); num_output_partitions];
     let mut open_partitions = vec![true; num_output_partitions];
     let mut open_count = num_output_partitions;
 
@@ -499,8 +706,10 @@ async fn run_partial_worker(
         }
 
         let est_per_part = (num_rows / num_output_partitions).saturating_add(16);
-        for idx_vec in &mut part_indices {
+        for (idx_vec, sub_vec) in part_indices.iter_mut().zip(part_sub_buckets.iter_mut())
+        {
             idx_vec.clear();
+            sub_vec.clear();
             if idx_vec.capacity() < est_per_part
                 && let Err(err) = idx_vec.try_reserve(est_per_part)
             {
@@ -512,17 +721,30 @@ async fn run_partial_worker(
                 );
                 return;
             }
+            if sub_vec.capacity() < est_per_part
+                && let Err(err) = sub_vec.try_reserve(est_per_part)
+            {
+                fail_and_cancel(
+                    &mut completion_guard,
+                    &DataFusionError::ResourcesExhausted(format!(
+                        "Failed to allocate partition sub-bucket buffer: {err}"
+                    )),
+                );
+                return;
+            }
         }
 
         if is_pow2 {
             for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
                 let part = (hash & part_mask) as usize;
                 part_indices[part].push(row_idx as u32);
+                part_sub_buckets[part].push((hash >> SUB_BUCKET_SHIFT) as u8);
             }
         } else {
             for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
                 let part = (hash % num_parts_u64) as usize;
                 part_indices[part].push(row_idx as u32);
+                part_sub_buckets[part].push((hash >> SUB_BUCKET_SHIFT) as u8);
             }
         }
 
@@ -531,6 +753,7 @@ async fn run_partial_worker(
                 continue;
             }
 
+            let sub_buckets = std::mem::take(&mut part_sub_buckets[p]);
             let sub_batch = if part_indices[p].len() == num_rows {
                 batch.clone()
             } else {
@@ -547,13 +770,16 @@ async fn run_partial_worker(
                 }
             };
 
-            let chunk_bytes = sub_batch.get_array_memory_size();
+            let chunk_bytes = sub_batch
+                .get_array_memory_size()
+                .saturating_add(sub_buckets.capacity());
 
             // Acquire reservation outside any await point.
             let try_reserve = queue_reservation.lock().try_grow(chunk_bytes);
             let chunk = match try_reserve {
                 Ok(()) => QueuedChunk::Memory(AccountedChunk::new(
                     sub_batch,
+                    sub_buckets,
                     chunk_bytes,
                     Arc::clone(&queue_reservation),
                 )),
@@ -658,6 +884,8 @@ impl Drop for ConsumerCancelGuard {
 pub(crate) struct TwoLevelFinalHashAggregateStream {
     schema: SchemaRef,
     input_schema: SchemaRef,
+    group_col_indices: Vec<usize>,
+    radix_promotion_threshold: usize,
     final_agg: AggregateExec,
     context: Arc<TaskContext>,
     partition: usize,
@@ -713,7 +941,7 @@ impl TwoLevelFinalHashAggregateStream {
                 let created = TwoLevelMergeHub::try_new(
                     final_agg,
                     partial_agg,
-                    group_col_indices,
+                    group_col_indices.clone(),
                     num_output_partitions,
                     context,
                 )?;
@@ -738,11 +966,10 @@ impl TwoLevelFinalHashAggregateStream {
         let hub_spill_manager = hub.spill_manager(partition);
         let fatal_error = hub.fatal_error();
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
-        let reservation = MemoryConsumer::new(format!(
-            "TwoLevelFinalHashAggregateStream[{partition}]"
-        ))
-        .with_can_spill(can_spill)
-        .register(context.memory_pool());
+        let reservation =
+            MemoryConsumer::new(format!("TwoLevelFinalHashAggregateStream[{partition}]"))
+                .with_can_spill(can_spill)
+                .register(context.memory_pool());
         let cancel_guard = ConsumerCancelGuard {
             hub,
             plan_hub_slot: Arc::clone(&final_agg.two_level_hub),
@@ -752,6 +979,8 @@ impl TwoLevelFinalHashAggregateStream {
         Ok(Self {
             schema,
             input_schema,
+            group_col_indices,
+            radix_promotion_threshold: DEFAULT_RADIX_PROMOTION_THRESHOLD,
             final_agg: final_agg.clone(),
             context: Arc::clone(context),
             partition,
@@ -819,15 +1048,98 @@ impl TwoLevelFinalHashAggregateStream {
         }
     }
 
-    /// Core streaming state machine: merges each incoming batch directly into
-    /// [`AggregateHashTable<FinalMarker>`] in a single `O(N)` pass with `O(1)`
-    /// buffer space, releasing each batch and its hub queue reservation
-    /// immediately after merging, then emits final results (or replays spills).
+    /// Overrides the per-partition group threshold for radix sub-bucket
+    /// promotion (unit tests only).
+    #[cfg(test)]
+    fn with_radix_promotion_threshold(mut self, threshold: usize) -> Self {
+        self.radix_promotion_threshold = threshold;
+        self
+    }
+
+    /// Returns whether extracted `take_state_batch()` columns can be normalized
+    /// back into `self.input_schema` layout (requiring `group_col_indices` to
+    /// form a permutation of `0..num_groups`).
+    fn can_promote_to_radix(&self) -> bool {
+        let num_groups = self.group_col_indices.len();
+        if self.input_schema.fields().len() < num_groups {
+            return false;
+        }
+        let mut seen = vec![false; num_groups];
+        for &idx in &self.group_col_indices {
+            if idx >= num_groups || seen[idx] {
+                return false;
+            }
+            seen[idx] = true;
+        }
+        true
+    }
+
+    /// Remaps an extracted `take_state_batch()` (whose leading `0..num_groups`
+    /// columns are in Final group-by order) back to `self.input_schema` column
+    /// order so radix hashing, batch concatenation, and subsequent
+    /// `AggregateHashTable::aggregate_batch` evaluation see the exact same
+    /// column layout as incoming Partial batches.
+    fn normalize_state_batch_to_input(
+        &self,
+        state_batch: RecordBatch,
+    ) -> Result<RecordBatch> {
+        let num_groups = self.group_col_indices.len();
+        let total_cols = self.input_schema.fields().len();
+        if state_batch.num_columns() != total_cols {
+            return Err(internal_datafusion_err!(
+                "Promoted state batch has {} columns, expected {}",
+                state_batch.num_columns(),
+                total_cols
+            ));
+        }
+
+        let is_identity = self
+            .group_col_indices
+            .iter()
+            .enumerate()
+            .all(|(out_pos, &in_idx)| out_pos == in_idx);
+        if is_identity && state_batch.schema().as_ref() == self.input_schema.as_ref() {
+            return Ok(state_batch);
+        }
+
+        let mut cols: Vec<Option<ArrayRef>> = vec![None; total_cols];
+        for (out_pos, &in_idx) in self.group_col_indices.iter().enumerate() {
+            cols[in_idx] = Some(Arc::clone(state_batch.column(out_pos)));
+        }
+        for (j, slot) in cols.iter_mut().enumerate().skip(num_groups) {
+            *slot = Some(Arc::clone(state_batch.column(j)));
+        }
+        let remapped: Vec<ArrayRef> = cols
+            .into_iter()
+            .map(|c| c.expect("all columns populated by permutation"))
+            .collect();
+        Ok(RecordBatch::try_new(
+            Arc::clone(&self.input_schema),
+            remapped,
+        )?)
+    }
+
+    /// Core streaming state machine: starts in direct `O(N)` streaming merge
+    /// into a single [`AggregateHashTable<FinalMarker>`] (optimal for low and
+    /// medium cardinality), and automatically promotes to 32-way L2/L3-resident
+    /// radix sub-bucketed merge once a partition crosses
+    /// `radix_promotion_threshold` distinct groups.
     fn create_stream(mut self) -> impl Stream<Item = Result<RecordBatch>> {
         async_try_stream(|mut emitter| async move {
+            enum FinalMergeMode {
+                Direct {
+                    hash_table: Box<AggregateHashTable<FinalMarker>>,
+                    spill_context: Option<Box<AggregateSpill>>,
+                },
+                Radix(RadixPartitionState),
+            }
+
             let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-            let mut hash_table = self.new_final_table()?;
-            let mut spill_context = self.new_spill_context()?;
+            let can_promote = self.can_promote_to_radix();
+            let mut mode = FinalMergeMode::Direct {
+                hash_table: Box::new(self.new_final_table()?),
+                spill_context: self.new_spill_context()?,
+            };
             let mut received_any_rows = false;
 
             while let Some(chunk) = self.rx.recv().await {
@@ -835,31 +1147,103 @@ impl TwoLevelFinalHashAggregateStream {
                     return Err(clone_fatal_error(err));
                 }
                 match chunk {
-                    QueuedChunk::Memory(mut accounted) => {
-                        let batch = accounted.take_batch();
-                        accounted.release();
-                        if batch.num_rows() == 0 {
-                            continue;
-                        }
-                        received_any_rows = true;
-                        let timer = elapsed_compute.timer();
-                        self.aggregate_or_spill(
-                            &batch,
-                            &mut hash_table,
-                            &mut spill_context,
-                        )?;
-                        timer.done();
-                    }
-                    QueuedChunk::Spilled(spill_file) => {
-                        if self
-                            .aggregate_spilled_file(
-                                spill_file,
-                                &mut hash_table,
-                                &mut spill_context,
-                            )
-                            .await?
-                        {
+                    QueuedChunk::Memory(mut accounted) => match &mut mode {
+                        FinalMergeMode::Direct {
+                            hash_table,
+                            spill_context,
+                        } => {
+                            let batch = accounted.take_batch();
+                            accounted.release();
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
                             received_any_rows = true;
+                            let timer = elapsed_compute.timer();
+                            self.aggregate_or_spill(&batch, hash_table, spill_context)?;
+                            let should_promote = can_promote
+                                && spill_context
+                                    .as_ref()
+                                    .is_none_or(|ctx| !ctx.has_spills())
+                                && hash_table.building_group_count()
+                                    >= self.radix_promotion_threshold;
+                            if should_promote {
+                                let state_batch = hash_table.take_state_batch()?;
+                                mode = FinalMergeMode::Radix(RadixPartitionState::new());
+                                self.reservation.try_resize(0)?;
+                                if let (FinalMergeMode::Radix(rs), Some(state_batch)) =
+                                    (&mut mode, state_batch)
+                                {
+                                    let normalized =
+                                        self.normalize_state_batch_to_input(state_batch)?;
+                                    self.push_radix_batch(rs, normalized, None)?;
+                                }
+                            }
+                            timer.done();
+                        }
+                        FinalMergeMode::Radix(radix_state) => {
+                            let (batch, sub_buckets) =
+                                accounted.take_batch_and_sub_buckets();
+                            accounted.release();
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            received_any_rows = true;
+                            let timer = elapsed_compute.timer();
+                            self.push_radix_batch(radix_state, batch, Some(sub_buckets))?;
+                            timer.done();
+                        }
+                    },
+                    QueuedChunk::Spilled(spill_file) => {
+                        let mut spilled_stream = self
+                            .hub_spill_manager
+                            .read_spill_as_stream_unbuffered(spill_file, None)?;
+                        while let Some(batch) = spilled_stream.next().await.transpose()? {
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            received_any_rows = true;
+                            let timer = elapsed_compute.timer();
+                            match &mut mode {
+                                FinalMergeMode::Direct {
+                                    hash_table,
+                                    spill_context,
+                                } => {
+                                    self.aggregate_or_spill(
+                                        &batch,
+                                        hash_table,
+                                        spill_context,
+                                    )?;
+                                    let should_promote = can_promote
+                                        && spill_context
+                                            .as_ref()
+                                            .is_none_or(|ctx| !ctx.has_spills())
+                                        && hash_table.building_group_count()
+                                            >= self.radix_promotion_threshold;
+                                    if should_promote {
+                                        let state_batch =
+                                            hash_table.take_state_batch()?;
+                                        mode = FinalMergeMode::Radix(
+                                            RadixPartitionState::new(),
+                                        );
+                                        self.reservation.try_resize(0)?;
+                                        if let (
+                                            FinalMergeMode::Radix(rs),
+                                            Some(state_batch),
+                                        ) = (&mut mode, state_batch)
+                                        {
+                                            let normalized = self
+                                                .normalize_state_batch_to_input(
+                                                    state_batch,
+                                                )?;
+                                            self.push_radix_batch(rs, normalized, None)?;
+                                        }
+                                    }
+                                }
+                                FinalMergeMode::Radix(radix_state) => {
+                                    self.push_radix_batch(radix_state, batch, None)?;
+                                }
+                            }
+                            timer.done();
                         }
                     }
                 }
@@ -875,12 +1259,443 @@ impl TwoLevelFinalHashAggregateStream {
                 return Ok(());
             }
 
-            self.emit_table_or_spills(hash_table, spill_context, &mut emitter)
-                .await?;
+            match mode {
+                FinalMergeMode::Direct {
+                    hash_table,
+                    spill_context,
+                } => {
+                    self.emit_table_or_spills(
+                        *hash_table,
+                        spill_context,
+                        0,
+                        &mut emitter,
+                    )
+                    .await?;
+                }
+                FinalMergeMode::Radix(mut radix_state) => {
+                    let timer = elapsed_compute.timer();
+                    self.flush_radix_staging(&mut radix_state)?;
+                    radix_state.release_ingestion_scratch();
+                    let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+                    timer.done();
+
+                    self.process_and_emit_radix_buckets(radix_state, &mut emitter)
+                        .await?;
+                }
+            }
+
             self.reservation.free();
             self.cancel_guard.mark_completed();
             Ok(())
         })
+    }
+
+    /// Stages `batch` into `radix_state`, splitting oversized batches into
+    /// bounded slices so scatter working sets and hash scratch stay bounded
+    /// under tight memory pools.
+    fn push_radix_batch(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+        batch: RecordBatch,
+        precomputed_sub_buckets: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let total_rows = batch.num_rows();
+        if total_rows == 0 {
+            return Ok(());
+        }
+
+        let batch_bytes = batch.get_array_memory_size();
+        if total_rows > RADIX_STAGING_TARGET_ROWS || batch_bytes > RADIX_STAGING_MAX_BYTES
+        {
+            let bytes_per_row = (batch_bytes / total_rows).max(1);
+            let max_rows_by_bytes = (RADIX_STAGING_MAX_BYTES / bytes_per_row).max(1);
+            let chunk_rows = RADIX_STAGING_TARGET_ROWS.min(max_rows_by_bytes).max(1);
+
+            let mut offset = 0;
+            while offset < total_rows {
+                let len = chunk_rows.min(total_rows - offset);
+                let slice = batch.slice(offset, len);
+                let slice_sb = precomputed_sub_buckets
+                    .as_ref()
+                    .map(|sb| sb[offset..offset + len].to_vec());
+                self.push_bounded_radix_slice(radix_state, slice, slice_sb)?;
+                offset += len;
+            }
+            return Ok(());
+        }
+
+        self.push_bounded_radix_slice(radix_state, batch, precomputed_sub_buckets)
+    }
+
+    /// Stages one bounded slice into `radix_state`, flushing before staging if
+    /// adding it would exceed the staging target and scattering immediately if
+    /// the staging target or memory budget is reached.
+    fn push_bounded_radix_slice(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+        batch: RecordBatch,
+        precomputed_sub_buckets: Option<Vec<u8>>,
+    ) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let batch_bytes = batch.get_array_memory_size();
+        if !radix_state.staging_batches.is_empty()
+            && (radix_state.staging_rows.saturating_add(batch.num_rows())
+                > RADIX_STAGING_TARGET_ROWS
+                || radix_state.staging_bytes.saturating_add(batch_bytes)
+                    > RADIX_STAGING_MAX_BYTES)
+        {
+            self.flush_radix_staging(radix_state)?;
+        }
+
+        let sub_buckets = match precomputed_sub_buckets {
+            Some(sb) => sb,
+            None => compute_sub_buckets(
+                &batch,
+                &self.group_col_indices,
+                &mut radix_state.hashes_buffer,
+            )?,
+        };
+        debug_assert_eq!(sub_buckets.len(), batch.num_rows());
+
+        let added_bytes = batch_bytes.saturating_add(sub_buckets.capacity());
+        radix_state.staging_rows += batch.num_rows();
+        radix_state.staging_bytes = radix_state.staging_bytes.saturating_add(added_bytes);
+        radix_state.staging_batches.push(batch);
+        radix_state.staging_sub_buckets.push(sub_buckets);
+
+        if radix_state.staging_rows >= RADIX_STAGING_TARGET_ROWS
+            || radix_state.staging_bytes >= RADIX_STAGING_MAX_BYTES
+            || self
+                .reservation
+                .try_resize(radix_state.reserved_bytes())
+                .is_err()
+        {
+            self.flush_radix_staging(radix_state)?;
+        }
+        Ok(())
+    }
+
+    /// Scatters staged batches into the 32 radix sub-buckets with bounded
+    /// workspace accounting, size-aware `gc_view_arrays` compaction, and
+    /// incremental memory-budget enforcement per sub-bucket.
+    fn flush_radix_staging(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+    ) -> Result<()> {
+        if radix_state.staging_batches.is_empty() {
+            return Ok(());
+        }
+        let staging_batches = std::mem::take(&mut radix_state.staging_batches);
+        let staging_sub_buckets = std::mem::take(&mut radix_state.staging_sub_buckets);
+        let total_rows = radix_state.staging_rows;
+        let staging_bytes = radix_state.staging_bytes;
+        radix_state.staging_rows = 0;
+        radix_state.staging_bytes = 0;
+
+        if staging_batches.len() == 1 {
+            let batch = staging_batches
+                .into_iter()
+                .next()
+                .expect("staging_batches len checked");
+            let sub_buckets = staging_sub_buckets
+                .into_iter()
+                .next()
+                .expect("staging_sub_buckets len checked");
+            return self.scatter_batch_into_radix(radix_state, batch, sub_buckets);
+        }
+
+        // Reserve temporary concat + index workspace up front; if even after
+        // spilling all in-memory buckets `concat_batches` does not fit in the
+        // memory budget, scatter each staged batch directly without copying.
+        let concat_workspace = staging_bytes
+            .saturating_mul(2)
+            .saturating_add(total_rows.saturating_mul(size_of::<u32>()));
+        match self.enforce_radix_memory_budget(radix_state, 0, concat_workspace) {
+            Ok(()) => {
+                let combined = concat_batches(&self.input_schema, &staging_batches)?;
+                drop(staging_batches);
+                let mut flat_sub_buckets = Vec::with_capacity(total_rows);
+                for sb_vec in staging_sub_buckets {
+                    flat_sub_buckets.extend_from_slice(&sb_vec);
+                }
+                self.scatter_batch_into_radix(radix_state, combined, flat_sub_buckets)
+            }
+            Err(DataFusionError::ResourcesExhausted(_)) => {
+                for (batch, sb_vec) in
+                    staging_batches.into_iter().zip(staging_sub_buckets)
+                {
+                    self.scatter_batch_into_radix(radix_state, batch, sb_vec)?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Scatters one bounded `batch` into the 32 radix sub-buckets, reserving
+    /// scatter workspace up front and enforcing `self.reservation`
+    /// incrementally as each sub-bucket is appended.
+    fn scatter_batch_into_radix(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+        batch: RecordBatch,
+        sub_buckets: Vec<u8>,
+    ) -> Result<()> {
+        let total_rows = batch.num_rows();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        debug_assert_eq!(sub_buckets.len(), total_rows);
+
+        let batch_bytes = batch.get_array_memory_size();
+        let mut counts = [0usize; NUM_RADIX_SUB_BUCKETS];
+        for &sb in &sub_buckets {
+            counts[sb as usize] += 1;
+        }
+        let mut bucket_indices: Vec<Vec<u32>> =
+            counts.iter().map(|&cnt| Vec::with_capacity(cnt)).collect();
+        for (row_idx, &sb) in sub_buckets.iter().enumerate() {
+            bucket_indices[sb as usize].push(row_idx as u32);
+        }
+        drop(sub_buckets);
+
+        let mut remaining_indices_bytes: usize = bucket_indices
+            .iter()
+            .map(|v| v.capacity().saturating_mul(size_of::<u32>()))
+            .sum();
+
+        // Reserve bounded scatter workspace up front, spilling existing
+        // in-memory sub-buckets as needed before allocating sub-batches.
+        let initial_workspace = batch_bytes.saturating_add(remaining_indices_bytes);
+        if let Err(err) =
+            self.enforce_radix_memory_budget(radix_state, 0, initial_workspace)
+        {
+            match err {
+                DataFusionError::ResourcesExhausted(_) if self.can_spill => {}
+                other => return Err(other),
+            }
+        }
+
+        for (b, indices) in bucket_indices.into_iter().enumerate() {
+            let idx_bytes = indices.capacity().saturating_mul(size_of::<u32>());
+            remaining_indices_bytes = remaining_indices_bytes.saturating_sub(idx_bytes);
+            if indices.is_empty() {
+                continue;
+            }
+            let sub_batch = if indices.len() == total_rows {
+                batch.clone()
+            } else {
+                let idx_array = UInt32Array::from(indices);
+                take_record_batch(&batch, &idx_array)?
+            };
+            let sub_batch = gc_view_arrays(&sub_batch)?;
+            let sub_bytes = sub_batch.get_array_memory_size();
+
+            let live_extra = batch_bytes
+                .saturating_add(remaining_indices_bytes)
+                .saturating_add(sub_bytes);
+            match self.enforce_radix_memory_budget(radix_state, 0, live_extra) {
+                Ok(()) => {
+                    radix_state.buckets[b]
+                        .mem_batches
+                        .push((sub_batch, sub_bytes));
+                    radix_state.buckets[b].mem_bytes =
+                        radix_state.buckets[b].mem_bytes.saturating_add(sub_bytes);
+                    radix_state.total_bucket_bytes =
+                        radix_state.total_bucket_bytes.saturating_add(sub_bytes);
+                }
+                Err(DataFusionError::ResourcesExhausted(err)) => {
+                    if !self.can_spill {
+                        return Err(DataFusionError::ResourcesExhausted(err));
+                    }
+                    // All other in-memory buckets are already spilled and this
+                    // sub-batch still exceeds the live budget: spill it directly
+                    // to this bucket's reusable spill file instead of buffering.
+                    radix_state.buckets[b]
+                        .append_spill_batch(&self.hub_spill_manager, &sub_batch)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        drop(batch);
+
+        self.enforce_radix_memory_budget(radix_state, 0, 0)
+    }
+
+    /// Resizes `self.reservation` to `radix_state.reserved_bytes() + extra_bytes`,
+    /// spilling the largest in-memory radix sub-bucket(s) in
+    /// `min_spillable_bucket..NUM_RADIX_SUB_BUCKETS` if needed.
+    fn enforce_radix_memory_budget(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+        min_spillable_bucket: usize,
+        extra_bytes: usize,
+    ) -> Result<()> {
+        loop {
+            let needed = radix_state.reserved_bytes().saturating_add(extra_bytes);
+            match self.reservation.try_resize(needed) {
+                Ok(()) => return Ok(()),
+                Err(DataFusionError::ResourcesExhausted(err)) => {
+                    if !self.can_spill {
+                        return Err(DataFusionError::ResourcesExhausted(err));
+                    }
+                    let victim = (min_spillable_bucket..NUM_RADIX_SUB_BUCKETS)
+                        .filter(|&i| radix_state.buckets[i].mem_bytes > 0)
+                        .max_by_key(|&i| radix_state.buckets[i].mem_bytes);
+                    if let Some(victim_idx) = victim {
+                        radix_state.spill_bucket_mem_batches(
+                            &self.hub_spill_manager,
+                            victim_idx,
+                        )?;
+                    } else if radix_state.hashes_buffer.capacity() > 0 {
+                        // Reclaim ingestion hash scratch if all buckets are
+                        // already spilled and scratch capacity still pushes us
+                        // over budget.
+                        radix_state.hashes_buffer = Vec::new();
+                    } else {
+                        return Err(DataFusionError::ResourcesExhausted(err));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Spills all remaining buffered future sub-buckets
+    /// (`start_bucket..NUM_RADIX_SUB_BUCKETS`) to disk and releases their
+    /// memory back to `self.reservation` before entering `AggregateSpill`
+    /// replay.
+    fn spill_all_remaining_buckets(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+        start_bucket: usize,
+    ) -> Result<()> {
+        for i in start_bucket..NUM_RADIX_SUB_BUCKETS {
+            if radix_state.buckets[i].mem_bytes > 0 {
+                radix_state.spill_bucket_mem_batches(&self.hub_spill_manager, i)?;
+            }
+        }
+        let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+        Ok(())
+    }
+
+    /// Processes each of the 32 radix sub-buckets sequentially in an
+    /// L2/L3-cache-resident [`AggregateHashTable<FinalMarker>`], emitting each
+    /// sub-bucket's completed output immediately before advancing to the next.
+    async fn process_and_emit_radix_buckets(
+        &mut self,
+        mut radix_state: RadixPartitionState,
+        emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
+    ) -> Result<()> {
+        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+
+        for b in 0..NUM_RADIX_SUB_BUCKETS {
+            let mut bucket = std::mem::take(&mut radix_state.buckets[b]);
+            if bucket.is_empty() {
+                continue;
+            }
+
+            let next_bucket = b + 1;
+            let mut hash_table = self.new_final_table()?;
+            let mut spill_context = self.new_spill_context()?;
+
+            for (batch, batch_bytes) in bucket.mem_batches {
+                let timer = elapsed_compute.timer();
+                hash_table.aggregate_batch(&batch)?;
+                drop(batch);
+                radix_state.total_bucket_bytes =
+                    radix_state.total_bucket_bytes.saturating_sub(batch_bytes);
+                self.reserve_radix_and_table(
+                    &mut radix_state,
+                    next_bucket,
+                    &mut hash_table,
+                    &mut spill_context,
+                )?;
+                timer.done();
+            }
+
+            if let Some(mut spill_writer) = bucket.spill_writer.take()
+                && let Some(spill_file) = spill_writer.finish()?
+            {
+                let mut spilled_stream = self
+                    .hub_spill_manager
+                    .read_spill_as_stream_unbuffered(spill_file, None)?;
+                while let Some(batch) = spilled_stream.next().await.transpose()? {
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    let timer = elapsed_compute.timer();
+                    hash_table.aggregate_batch(&batch)?;
+                    self.reserve_radix_and_table(
+                        &mut radix_state,
+                        next_bucket,
+                        &mut hash_table,
+                        &mut spill_context,
+                    )?;
+                    timer.done();
+                }
+            }
+
+            // Before entering AggregateSpill replay, spill any remaining
+            // buffered future sub-buckets so their memory is freed back to
+            // `self.reservation` and replay operates within the single
+            // FairSpillPool budget.
+            if spill_context.as_ref().is_some_and(|ctx| ctx.has_spills()) {
+                self.spill_all_remaining_buckets(&mut radix_state, next_bucket)?;
+            }
+
+            self.emit_table_or_spills(
+                hash_table,
+                spill_context,
+                radix_state.reserved_bytes(),
+                emitter,
+            )
+            .await?;
+            let _ = self.reservation.try_resize(radix_state.reserved_bytes());
+        }
+
+        radix_state.buckets = Vec::new();
+        debug_assert_eq!(radix_state.reserved_bytes(), 0);
+        Ok(())
+    }
+
+    /// Reserves memory for remaining buffered radix sub-buckets plus the active
+    /// `hash_table`, spilling remaining sub-buckets first and falling back to
+    /// [`AggregateSpill`] on `hash_table` if needed.
+    fn reserve_radix_and_table(
+        &mut self,
+        radix_state: &mut RadixPartitionState,
+        next_bucket: usize,
+        hash_table: &mut AggregateHashTable<FinalMarker>,
+        spill_context: &mut Option<Box<AggregateSpill>>,
+    ) -> Result<()> {
+        let table_needed =
+            Self::reservation_size_for_table(hash_table, spill_context.as_deref());
+        match self.enforce_radix_memory_budget(radix_state, next_bucket, table_needed) {
+            Ok(()) => Ok(()),
+            Err(DataFusionError::ResourcesExhausted(err)) => {
+                if let Some(spill_ctx) = spill_context.as_mut()
+                    && hash_table.building_group_count() > 0
+                {
+                    let state_batch = hash_table.take_state_batch()?;
+                    if state_batch.is_none() {
+                        return Err(DataFusionError::ResourcesExhausted(err));
+                    }
+                    spill_ctx.sort_and_spill(state_batch)?;
+                    let post_spill =
+                        Self::reservation_size_for_table(hash_table, Some(spill_ctx));
+                    let _ = self.reservation.try_resize(
+                        radix_state.reserved_bytes().saturating_add(post_spill),
+                    );
+                    Ok(())
+                } else {
+                    Err(DataFusionError::ResourcesExhausted(err))
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Aggregates `batch` into `hash_table`, spilling `hash_table` to disk if
@@ -917,39 +1732,15 @@ impl TwoLevelFinalHashAggregateStream {
         }
     }
 
-    /// Reads a hub-spilled partial-state file and feeds every non-empty batch
-    /// into `hash_table`. Returns `true` if at least one row was aggregated.
-    async fn aggregate_spilled_file(
-        &mut self,
-        spill_file: Arc<dyn SpillFile>,
-        hash_table: &mut AggregateHashTable<FinalMarker>,
-        spill_context: &mut Option<Box<AggregateSpill>>,
-    ) -> Result<bool> {
-        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-        let mut spilled_stream = self
-            .hub_spill_manager
-            .read_spill_as_stream_unbuffered(spill_file, None)?;
-        let mut received_any = false;
-        while let Some(batch) = spilled_stream.next().await.transpose()? {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            received_any = true;
-            let timer = elapsed_compute.timer();
-            self.aggregate_or_spill(&batch, hash_table, spill_context)?;
-            timer.done();
-        }
-        Ok(received_any)
-    }
-
     /// Emits final output batches from either `spill_context` (if any spill
     /// occurred) or directly from `hash_table`, accounting for materialized
-    /// output memory with `spill_output` fallback and resetting reservation to
-    /// zero afterwards.
+    /// output memory with `spill_output` fallback and restoring reservation to
+    /// `base_reserved_bytes` afterwards.
     async fn emit_table_or_spills(
         &mut self,
         mut hash_table: AggregateHashTable<FinalMarker>,
         spill_context: Option<Box<AggregateSpill>>,
+        base_reserved_bytes: usize,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<()> {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
@@ -962,7 +1753,7 @@ impl TwoLevelFinalHashAggregateStream {
             spill_ctx.sort_and_spill(state_batch)?;
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
-            self.reservation.try_resize(0)?;
+            self.reservation.try_resize(base_reserved_bytes)?;
             let mut merged = spill_ctx.into_replay_stream(
                 &self.baseline_metrics,
                 metrics,
@@ -984,12 +1775,12 @@ impl TwoLevelFinalHashAggregateStream {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already
-                // resets to zero.
-                self.reservation.try_resize(0)?;
+                // resets to `base_reserved_bytes`.
+                self.reservation.try_resize(base_reserved_bytes)?;
                 return Ok(());
             };
 
-            let needed = hash_table.memory_size();
+            let needed = base_reserved_bytes.saturating_add(hash_table.memory_size());
             match self.reservation.try_resize(needed) {
                 Ok(()) => {}
                 // The materialized output is bigger than the table was. Write
@@ -1007,7 +1798,7 @@ impl TwoLevelFinalHashAggregateStream {
                         std::iter::once(Ok(batch)).chain(remaining),
                     )?;
                     drop(hash_table);
-                    self.reservation.try_resize(0)?;
+                    self.reservation.try_resize(base_reserved_bytes)?;
                     timer.done();
 
                     while let Some(batch) = output.next().await.transpose()? {
@@ -1037,7 +1828,7 @@ mod tests {
     use crate::execution_plan::{Boundedness, EmissionType, PlanProperties};
     use crate::test::TestMemoryExec;
     use crate::{DisplayAs, DisplayFormatType, collect};
-    use arrow::array::{Array, Int64Array, StringViewArray};
+    use arrow::array::{Array, AsArray, Int64Array, StringViewArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_execution::memory_pool::{FairSpillPool, MemoryPool};
@@ -1073,11 +1864,7 @@ mod tests {
     }
 
     impl DisplayAs for ForeignShuffleExec {
-        fn fmt_as(
-            &self,
-            _t: DisplayFormatType,
-            f: &mut fmt::Formatter,
-        ) -> fmt::Result {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
             write!(f, "ForeignShuffleExec")
         }
     }
@@ -1153,10 +1940,7 @@ mod tests {
 
         let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
             partial,
-            Partitioning::Hash(
-                vec![col("k", &partial_schema)?],
-                num_final_partitions,
-            ),
+            Partitioning::Hash(vec![col("k", &partial_schema)?], num_final_partitions),
         )?);
 
         let final_group_by = PhysicalGroupBy::new_single(vec![(
@@ -1236,7 +2020,11 @@ mod tests {
                 } else {
                     Some(format!("https://example.org/long/url/path/item-{i:06}"))
                 };
-                let val = if i % 11 == 0 { None } else { Some((p + 1) as i64) };
+                let val = if i % 11 == 0 {
+                    None
+                } else {
+                    Some((p + 1) as i64)
+                };
                 let entry = expected.entry(key.clone()).or_insert((0, None));
                 if let Some(v) = val {
                     entry.0 += 1;
@@ -1372,9 +2160,8 @@ mod tests {
                 let mut vals = Vec::with_capacity(1_000);
                 for j in 0..1_000usize {
                     let i = b * 1_000 + j;
-                    let key = Some(format!(
-                        "https://spill.example.com/bucket/test/key-{i:06}"
-                    ));
+                    let key =
+                        Some(format!("https://spill.example.com/bucket/test/key-{i:06}"));
                     let val = (p + 1) as i64;
                     let entry = expected.entry(key.clone()).or_insert((0, None));
                     entry.0 += 1;
@@ -2172,7 +2959,10 @@ mod tests {
         impl ExpandingUdaf {
             fn new() -> Self {
                 Self {
-                    signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+                    signature: Signature::exact(
+                        vec![DataType::Int64],
+                        Volatility::Immutable,
+                    ),
                 }
             }
         }
@@ -2329,6 +3119,732 @@ mod tests {
             0,
             "all reservations must be released after output emission"
         );
+        Ok(())
+    }
+
+    async fn collect_all_radix_partitions(
+        final_agg: &AggregateExec,
+        ctx: &Arc<TaskContext>,
+        radix_threshold: usize,
+    ) -> Result<Vec<RecordBatch>> {
+        let (repart, partial_agg) = can_use_two_level_bucket_merge(final_agg)
+            .expect("plan must be eligible for two-level merge");
+        let num_partitions = repart.partitioning().partition_count();
+        let mut streams = Vec::with_capacity(num_partitions);
+        for p in 0..num_partitions {
+            let stream = TwoLevelFinalHashAggregateStream::new(
+                final_agg,
+                repart,
+                partial_agg,
+                ctx,
+                p,
+            )?
+            .with_radix_promotion_threshold(radix_threshold)
+            .into_stream();
+            streams.push(stream);
+        }
+
+        let mut handles = Vec::with_capacity(num_partitions);
+        for mut stream in streams {
+            handles.push(SpawnedTask::spawn(async move {
+                let mut out = Vec::new();
+                while let Some(batch) = stream.next().await {
+                    out.push(batch?);
+                }
+                Ok::<Vec<RecordBatch>, DataFusionError>(out)
+            }));
+        }
+
+        let mut all_batches = Vec::new();
+        for handle in handles {
+            let part_batches = handle.join().await.unwrap()?;
+            all_batches.extend(part_batches);
+        }
+        Ok(all_batches)
+    }
+
+    #[tokio::test]
+    async fn test_two_level_radix_sub_bucket_merge_string_view_and_nulls() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+
+        let mut expected: HashMap<Option<String>, (i64, Option<i64>)> = HashMap::new();
+        let mut partitions = Vec::new();
+        for part in 0..4usize {
+            let mut part_batches = Vec::new();
+            for b in 0..8usize {
+                let mut ks: Vec<Option<String>> = Vec::with_capacity(512);
+                let mut vs: Vec<Option<i64>> = Vec::with_capacity(512);
+                for r in 0..512usize {
+                    let key_id = (part * 137 + b * 251 + r) % 2_000;
+                    let k = if r % 47 == 0 {
+                        None
+                    } else if key_id % 3 == 0 {
+                        // Inline ByteView (<= 12 bytes)
+                        Some(format!("in_{key_id}"))
+                    } else {
+                        // Outlined ByteView (> 12 bytes)
+                        Some(format!("https://example.org/radix/bucket/key_{key_id:06}"))
+                    };
+                    let v = if r % 19 == 0 {
+                        None
+                    } else {
+                        Some(((key_id % 100) + 1) as i64)
+                    };
+                    let entry = expected.entry(k.clone()).or_insert((0, None));
+                    if let Some(val) = v {
+                        entry.0 += 1;
+                        entry.1 = Some(entry.1.unwrap_or(0) + val);
+                    }
+                    ks.push(k);
+                    vs.push(v);
+                }
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringViewArray::from(ks)),
+                        Arc::new(Int64Array::from(vs)),
+                    ],
+                )?;
+                part_batches.push(batch);
+            }
+            partitions.push(part_batches);
+        }
+
+        let final_agg = build_two_stage_plan(partitions, schema, 4)?;
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        // Force promotion to 32-way radix sub-bucket mode well before all 2,000 keys arrive.
+        let batches = collect_all_radix_partitions(&final_agg, &ctx, 64).await?;
+        let actual = collect_key_counts(&batches);
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_two_level_radix_sub_bucket_merge_multi_column_primitive() -> Result<()>
+    {
+        use arrow::array::Int32Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int64, false),
+            Field::new("k2", DataType::Int32, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let mut expected: HashMap<(i64, i32), (i64, i64)> = HashMap::new();
+        let mut partitions = Vec::new();
+        for part in 0..4usize {
+            let mut part_batches = Vec::new();
+            for b in 0..4usize {
+                let mut k1s = Vec::with_capacity(512);
+                let mut k2s = Vec::with_capacity(512);
+                let mut vs = Vec::with_capacity(512);
+                for r in 0..512usize {
+                    let g = ((part * 311 + b * 173 + r) % 3_000) as i64;
+                    let k1 = g * 1_000_003;
+                    let k2 = (g % 97) as i32;
+                    let v = (r % 17) as i64 + 1;
+                    let entry = expected.entry((k1, k2)).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += v;
+                    k1s.push(k1);
+                    k2s.push(k2);
+                    vs.push(v);
+                }
+                part_batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(k1s)),
+                        Arc::new(Int32Array::from(k2s)),
+                        Arc::new(Int64Array::from(vs)),
+                    ],
+                )?);
+            }
+            partitions.push(part_batches);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_group_by = PhysicalGroupBy::new_single(vec![
+            (col("k1", &schema)?, "k1".to_string()),
+            (col("k2", &schema)?, "k2".to_string()),
+        ]);
+        let count_expr = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        );
+        let sum_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("total")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_group_by,
+            vec![Arc::clone(&count_expr), Arc::clone(&sum_expr)],
+            vec![None, None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let partial_schema = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(
+                vec![col("k1", &partial_schema)?, col("k2", &partial_schema)?],
+                4,
+            ),
+        )?);
+        let final_group_by = PhysicalGroupBy::new_single(vec![
+            (col("k1", &partial_schema)?, "k1".to_string()),
+            (col("k2", &partial_schema)?, "k2".to_string()),
+        ]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_group_by,
+            vec![count_expr, sum_expr],
+            vec![None, None],
+            repart,
+            schema,
+        )?);
+
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let batches = collect_all_radix_partitions(&final_agg, &ctx, 64).await?;
+        let mut actual: HashMap<(i64, i32), (i64, i64)> = HashMap::new();
+        for batch in batches {
+            let k1s = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            let k2s = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int32Type>();
+            let cnts = batch
+                .column(2)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            let sums = batch
+                .column(3)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            for i in 0..batch.num_rows() {
+                let prev = actual
+                    .insert((k1s.value(i), k2s.value(i)), (cnts.value(i), sums.value(i)));
+                assert!(prev.is_none());
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_two_level_radix_sub_bucket_merge_spills_under_tight_pool() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let mut expected: HashMap<Option<String>, (i64, Option<i64>)> = HashMap::new();
+        let mut partitions = Vec::new();
+        for part in 0..2usize {
+            let mut part_batches = Vec::new();
+            for b in 0..10usize {
+                let mut ks = Vec::with_capacity(512);
+                let mut vs = Vec::with_capacity(512);
+                for r in 0..512usize {
+                    let id = (part * 1009 + b * 503 + r) % 4_000;
+                    let k = format!(
+                        "https://radix-spill.example.com/path/segment/{id:08}/payload_padding"
+                    );
+                    let v = (id % 50 + 1) as i64;
+                    let entry = expected.entry(Some(k.clone())).or_insert((0, None));
+                    entry.0 += 1;
+                    entry.1 = Some(entry.1.unwrap_or(0) + v);
+                    ks.push(k);
+                    vs.push(v);
+                }
+                part_batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringViewArray::from(ks)),
+                        Arc::new(Int64Array::from(vs)),
+                    ],
+                )?);
+            }
+            partitions.push(part_batches);
+        }
+
+        let final_agg = build_two_stage_plan(partitions, schema, 2)?;
+        // Tight FairSpillPool forcing radix sub-bucket spills to disk.
+        let pool = Arc::new(FairSpillPool::new(512 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(
+                    datafusion_execution::config::SessionConfig::new()
+                        .with_batch_size(64),
+                )
+                .with_runtime(runtime),
+        );
+
+        let batches = collect_all_radix_partitions(&final_agg, &ctx, 32).await?;
+        let actual = collect_key_counts(&batches);
+        assert_eq!(actual, expected);
+        assert!(
+            final_agg.metrics().unwrap().spill_count().unwrap_or(0) > 0,
+            "tight FairSpillPool in radix mode should trigger spills"
+        );
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_two_level_radix_sub_bucket_merge_default_threshold_high_cardinality()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        // 150,000 distinct keys across 2 Final partitions -> ~75,000 per partition,
+        // crossing `DEFAULT_RADIX_PROMOTION_THRESHOLD` (65,536) in production mode.
+        let total_keys = 150_000i64;
+        let batch_len = 15_000usize;
+        let mut partitions = vec![Vec::new(); 2];
+        for chunk_idx in 0..(total_keys as usize / batch_len) {
+            let start = (chunk_idx * batch_len) as i64;
+            let ks: Vec<i64> = (start..start + batch_len as i64).collect();
+            let vs: Vec<i64> = vec![1; batch_len];
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?;
+            partitions[chunk_idx % 2].push(batch);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+        let count_expr = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_group_by,
+            vec![Arc::clone(&count_expr)],
+            vec![None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let partial_schema = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(vec![col("k", &partial_schema)?], 2),
+        )?);
+        let final_group_by = PhysicalGroupBy::new_single(vec![(
+            col("k", &partial_schema)?,
+            "k".to_string(),
+        )]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_group_by,
+            vec![count_expr],
+            vec![None],
+            repart,
+            schema,
+        )?);
+
+        let pool = Arc::new(FairSpillPool::new(128 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let coalesced: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(final_agg));
+        let batches = collect(coalesced, ctx).await?;
+
+        let mut total_rows = 0i64;
+        let mut total_count = 0i64;
+        for batch in batches {
+            let cnts = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            total_rows += batch.num_rows() as i64;
+            for i in 0..batch.num_rows() {
+                assert_eq!(cnts.value(i), 1);
+                total_count += cnts.value(i);
+            }
+        }
+        assert_eq!(total_rows, total_keys);
+        assert_eq!(total_count, total_keys);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_two_level_radix_promotion_reordered_same_typed_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        // Build asymmetric (a, b) pairs with repeated keys across many batches
+        // so groups accumulate before radix promotion AND repeat after promotion.
+        let mut expected: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
+        let mut partitions = Vec::new();
+        for part in 0..2usize {
+            let mut part_batches = Vec::new();
+            for batch_idx in 0..8usize {
+                let mut a_vals = Vec::with_capacity(256);
+                let mut b_vals = Vec::with_capacity(256);
+                let mut v_vals = Vec::with_capacity(256);
+                for r in 0..256usize {
+                    let g = ((part * 137 + batch_idx * 97 + r) % 400) as i64;
+                    let a = g + 1;
+                    let b = g * 1_000 + 7; // distinct from `a`, same Int64 type
+                    let v = ((r % 13) + 1) as i64;
+                    // Final output is keyed by (b, a)
+                    let entry = expected.entry((b, a)).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += v;
+                    a_vals.push(a);
+                    b_vals.push(b);
+                    v_vals.push(v);
+                }
+                part_batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(a_vals)),
+                        Arc::new(Int64Array::from(b_vals)),
+                        Arc::new(Int64Array::from(v_vals)),
+                    ],
+                )?);
+            }
+            partitions.push(part_batches);
+        }
+
+        // Build two-level plan with Partial grouped by [a@0, b@1] and
+        // Repartition + FinalPartitioned grouped by reordered [b@1, a@0].
+        let build_plan = |wrap_foreign: bool| -> Result<Arc<AggregateExec>> {
+            let scan: Arc<dyn ExecutionPlan> =
+                TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+            let partial_group_by = PhysicalGroupBy::new_single(vec![
+                (col("a", &schema)?, "a".to_string()),
+                (col("b", &schema)?, "b".to_string()),
+            ]);
+            let count_expr = Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("cnt")
+                    .build()?,
+            );
+            let sum_expr = Arc::new(
+                AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("total")
+                    .build()?,
+            );
+            let partial = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                partial_group_by,
+                vec![Arc::clone(&count_expr), Arc::clone(&sum_expr)],
+                vec![None, None],
+                scan,
+                Arc::clone(&schema),
+            )?);
+            let partial_schema = partial.schema();
+            let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                partial,
+                Partitioning::Hash(
+                    vec![col("b", &partial_schema)?, col("a", &partial_schema)?],
+                    2,
+                ),
+            )?);
+            let final_input: Arc<dyn ExecutionPlan> = if wrap_foreign {
+                Arc::new(ForeignShuffleExec::new(repart))
+            } else {
+                repart
+            };
+            let final_group_by = PhysicalGroupBy::new_single(vec![
+                (col("b", &partial_schema)?, "b".to_string()),
+                (col("a", &partial_schema)?, "a".to_string()),
+            ]);
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                final_group_by,
+                vec![count_expr, sum_expr],
+                vec![None, None],
+                final_input,
+                Arc::clone(&schema),
+            )?))
+        };
+
+        let parse_results = |batches: &[RecordBatch]| -> HashMap<(i64, i64), (i64, i64)> {
+            let mut out = HashMap::new();
+            for batch in batches {
+                let bs = batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                let a_col = batch
+                    .column(1)
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                let cnts = batch
+                    .column(2)
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                let sums = batch
+                    .column(3)
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..batch.num_rows() {
+                    let prev = out.insert(
+                        (bs.value(i), a_col.value(i)),
+                        (cnts.value(i), sums.value(i)),
+                    );
+                    assert!(
+                        prev.is_none(),
+                        "duplicate final group ({}, {})",
+                        bs.value(i),
+                        a_col.value(i)
+                    );
+                }
+            }
+            out
+        };
+
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        // 1. Two-level radix-promoted execution (low threshold = 32 guarantees promotion)
+        let two_level_plan = build_plan(false)?;
+        assert!(can_use_two_level_bucket_merge(&two_level_plan).is_some());
+        let radix_batches =
+            collect_all_radix_partitions(&two_level_plan, &ctx, 32).await?;
+        let radix_actual = parse_results(&radix_batches);
+
+        // 2. Standard AggregateExec execution via ForeignShuffleExec
+        let std_plan = build_plan(true)?;
+        assert!(can_use_two_level_bucket_merge(&std_plan).is_none());
+        let std_batches =
+            collect(Arc::new(CoalescePartitionsExec::new(std_plan)), ctx).await?;
+        let std_actual = parse_results(&std_batches);
+
+        assert_eq!(radix_actual, expected);
+        assert_eq!(radix_actual, std_actual);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_radix_gc_view_arrays_does_not_expand_shared_long_string() -> Result<()> {
+        use arrow::array::{GenericByteViewArray, make_view};
+        use arrow::buffer::{Buffer, ScalarBuffer};
+        use arrow::datatypes::StringViewType;
+
+        // Build a 16 KiB string stored once in a single backing buffer and
+        // referenced by 1,000 rows (simulating dictionary-decoded / repeated views).
+        let long_str = "x".repeat(16 * 1024);
+        let data_buf = Buffer::from(long_str.as_bytes());
+        let single_view = make_view(long_str.as_bytes(), 0, 0);
+        let views = ScalarBuffer::from(vec![single_view; 1_000]);
+        let shared_array =
+            GenericByteViewArray::<StringViewType>::try_new(views, vec![data_buf], None)?;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(shared_array) as ArrayRef])?;
+        let before_bytes = batch.get_array_memory_size();
+
+        let compacted = gc_view_arrays(&batch)?;
+        let after_bytes = compacted.get_array_memory_size();
+        assert!(
+            after_bytes <= before_bytes,
+            "gc_view_arrays must not expand repeated views of a shared string: before={before_bytes}, after={after_bytes}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_radix_sub_bucket_multiple_evictions_bounded_single_spill_file()
+    -> Result<()> {
+        use crate::metrics::ExecutionPlanMetricsSet;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let runtime = RuntimeEnvBuilder::new().build_arc()?;
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let spill_metrics = SpillMetrics::new(&metrics_set, 0);
+        let spill_manager = SpillManager::new(
+            Arc::clone(&runtime),
+            spill_metrics.clone(),
+            Arc::clone(&schema),
+        );
+
+        let mut radix_state = RadixPartitionState::new();
+        let target_bucket = 7usize;
+
+        // Perform 5 separate evictions on the exact same sub-bucket.
+        for round in 0..5i64 {
+            let ks: Vec<i64> = (round * 10..(round + 1) * 10).collect();
+            let vs: Vec<i64> = vec![round + 1; 10];
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?;
+            let batch_bytes = batch.get_array_memory_size();
+            radix_state.buckets[target_bucket]
+                .mem_batches
+                .push((batch, batch_bytes));
+            radix_state.buckets[target_bucket].mem_bytes += batch_bytes;
+            radix_state.total_bucket_bytes += batch_bytes;
+
+            radix_state.spill_bucket_mem_batches(&spill_manager, target_bucket)?;
+            assert_eq!(radix_state.buckets[target_bucket].mem_bytes, 0);
+            assert_eq!(radix_state.buckets[target_bucket].mem_batches.capacity(), 0);
+        }
+
+        // Regardless of 5 evictions, at most ONE spill file was created for this bucket.
+        assert_eq!(
+            spill_metrics.spill_file_count.value(),
+            1,
+            "multiple evictions on one sub-bucket must reuse a single InProgressSpillFile"
+        );
+
+        // Finalize once and verify all 50 rows across all 5 evictions are readable.
+        let spill_file = radix_state.buckets[target_bucket]
+            .spill_writer
+            .take()
+            .expect("spill_writer should be present")
+            .finish()?
+            .expect("spill_file should be finalized");
+        let mut reader =
+            spill_manager.read_spill_as_stream_unbuffered(spill_file, None)?;
+        let mut total_rows = 0usize;
+        while let Some(batch) = reader.next().await.transpose()? {
+            total_rows += batch.num_rows();
+        }
+        assert_eq!(total_rows, 50);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_radix_spill_replay_and_scratch_accounting_under_tight_pool()
+    -> Result<()> {
+        // 1. Verify RadixPartitionState accounts for hashes_buffer and container capacities
+        //    and releases ingestion scratch cleanly.
+        let mut state = RadixPartitionState::new();
+        let base_bytes = state.reserved_bytes();
+        assert!(
+            base_bytes >= NUM_RADIX_SUB_BUCKETS * size_of::<RadixSubBucket>(),
+            "buckets Vec capacity must be accounted in reserved_bytes()"
+        );
+        state.hashes_buffer.resize(4096, 0);
+        let with_hashes = state.reserved_bytes();
+        assert!(
+            with_hashes >= base_bytes + 4096 * size_of::<u64>(),
+            "hashes_buffer capacity must be accounted in reserved_bytes()"
+        );
+        state.release_ingestion_scratch();
+        assert_eq!(state.hashes_buffer.capacity(), 0);
+        assert_eq!(state.reserved_bytes(), base_bytes);
+
+        // 2. Drive a full radix-promoted aggregation under a tight FairSpillPool
+        //    that forces both radix sub-bucket spills AND AggregateSpill replay
+        //    within radix sub-buckets, verifying peak reservations stay within budget.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let mut expected: HashMap<Option<String>, (i64, Option<i64>)> = HashMap::new();
+        let mut partitions = Vec::new();
+        for part in 0..2usize {
+            let mut part_batches = Vec::new();
+            for b in 0..12usize {
+                let mut ks = Vec::with_capacity(256);
+                let mut vs = Vec::with_capacity(256);
+                for r in 0..256usize {
+                    let id = (part * 701 + b * 257 + r) % 3_500;
+                    let k = format!(
+                        "https://tight-replay.example.com/bucket/item/{id:08}/{}",
+                        "p".repeat(64)
+                    );
+                    let v = (id % 31 + 1) as i64;
+                    let entry = expected.entry(Some(k.clone())).or_insert((0, None));
+                    entry.0 += 1;
+                    entry.1 = Some(entry.1.unwrap_or(0) + v);
+                    ks.push(k);
+                    vs.push(v);
+                }
+                part_batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringViewArray::from(ks)),
+                        Arc::new(Int64Array::from(vs)),
+                    ],
+                )?);
+            }
+            partitions.push(part_batches);
+        }
+
+        let final_agg = build_two_stage_plan(partitions, schema, 2)?;
+        let pool_limit = 384 * 1024;
+        let pool = Arc::new(FairSpillPool::new(pool_limit));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(
+                    datafusion_execution::config::SessionConfig::new()
+                        .with_batch_size(64),
+                )
+                .with_runtime(runtime),
+        );
+
+        let batches = collect_all_radix_partitions(&final_agg, &ctx, 32).await?;
+        let actual = collect_key_counts(&batches);
+        assert_eq!(actual, expected);
+        assert!(
+            final_agg.metrics().unwrap().spill_count().unwrap_or(0) > 0,
+            "tight FairSpillPool should trigger spills"
+        );
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }

@@ -135,36 +135,42 @@ impl GroupValues for GroupValuesRows {
         batch_hashes.resize(n_rows, 0);
         create_hashes(cols, &self.random_state, batch_hashes)?;
 
+        let _ = groups.try_reserve(n_rows);
         for (row, &target_hash) in batch_hashes.iter().enumerate() {
-            let entry = self.map.find_mut(target_hash, |(exist_hash, group_idx)| {
+            let row_bytes = group_rows.row(row);
+            let eq = |&(exist_hash, group_idx): &(u64, usize)| {
                 // Somewhat surprisingly, this closure can be called even if the
                 // hash doesn't match, so check the hash first with an integer
-                // comparison first avoid the more expensive comparison with
+                // comparison to avoid the more expensive comparison with the
                 // group value. https://github.com/apache/datafusion/pull/11718
-                target_hash == *exist_hash
-                    // verify that the group that we are inserting with hash is
-                    // actually the same key value as the group in
-                    // existing_idx  (aka group_values @ row)
-                    && group_rows.row(row) == group_values.row(*group_idx)
-            });
-
-            let group_idx = match entry {
-                // Existing group_index for this group value
-                Some((_hash, group_idx)) => *group_idx,
-                //  1.2 Need to create new entry for the group
-                None => {
-                    // Add new entry to aggr_state and save newly created index
-                    let group_idx = group_values.num_rows();
-                    group_values.push(group_rows.row(row));
-
-                    // for hasher function, use precomputed hash value
-                    self.map.insert_unique(
-                        target_hash,
-                        (target_hash, group_idx),
-                        |(hash, _group_index)| *hash,
-                    );
-                    group_idx
+                target_hash == exist_hash && row_bytes == group_values.row(group_idx)
+            };
+            let group_idx = if self.map.len() < self.map.capacity() {
+                match self.map.entry(target_hash, eq, |(hash, _)| *hash) {
+                    // Existing group_index for this group value
+                    hashbrown::hash_table::Entry::Occupied(occ) => occ.get().1,
+                    // 1.2 Need to create new entry for the group
+                    hashbrown::hash_table::Entry::Vacant(vac) => {
+                        // Add new entry to aggr_state and save newly created index
+                        let group_idx = group_values.num_rows();
+                        group_values.push(row_bytes);
+                        vac.insert((target_hash, group_idx));
+                        group_idx
+                    }
                 }
+            } else if let Some(&(_, group_idx)) = self.map.find(target_hash, eq) {
+                // At capacity boundary: probe without triggering table growth
+                // for existing keys.
+                group_idx
+            } else {
+                let group_idx = group_values.num_rows();
+                group_values.push(row_bytes);
+                self.map.insert_unique(
+                    target_hash,
+                    (target_hash, group_idx),
+                    |(hash, _)| *hash,
+                );
+                group_idx
             };
             groups.push(group_idx);
         }
@@ -718,5 +724,63 @@ mod tests {
             initial_size,
             "should release memory back to original size"
         );
+    }
+
+    #[test]
+    fn test_intern_existing_keys_at_capacity_boundary_does_not_grow_map() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, false),
+        ]));
+        let mut group_values = GroupValuesRows::try_new(schema)?;
+        let mut groups = Vec::new();
+
+        // Insert one key to trigger initial allocation, then fill to exact capacity.
+        let mut next_key = 0i32;
+        loop {
+            let col_a = Arc::new(Int32Array::from(vec![next_key])) as ArrayRef;
+            let col_b =
+                Arc::new(StringArray::from(vec![format!("k_{next_key}")])) as ArrayRef;
+            group_values.intern(&[col_a, col_b], &mut groups)?;
+            next_key += 1;
+            if group_values.map.len() == group_values.map.capacity()
+                && group_values.map.capacity() > 0
+            {
+                break;
+            }
+        }
+
+        let boundary_capacity = group_values.map.capacity();
+        let boundary_alloc_size = group_values.map.allocation_size();
+        assert_eq!(group_values.map.len(), boundary_capacity);
+
+        // Repeatedly intern all existing keys at the exact capacity boundary.
+        let existing_a = Arc::new(Int32Array::from_iter_values(0..next_key)) as ArrayRef;
+        let existing_b = Arc::new(StringArray::from_iter_values(
+            (0..next_key).map(|i| format!("k_{i}")),
+        )) as ArrayRef;
+        for _ in 0..3 {
+            group_values.intern(
+                &[Arc::clone(&existing_a), Arc::clone(&existing_b)],
+                &mut groups,
+            )?;
+            assert_eq!(
+                group_values.map.capacity(),
+                boundary_capacity,
+                "existing keys at capacity boundary must not grow hash table"
+            );
+            assert_eq!(group_values.map.allocation_size(), boundary_alloc_size);
+            assert_eq!(group_values.len(), next_key as usize);
+        }
+
+        // Inserting one genuinely new key at the boundary must grow cleanly.
+        let new_a = Arc::new(Int32Array::from(vec![next_key])) as ArrayRef;
+        let new_b =
+            Arc::new(StringArray::from(vec![format!("k_{next_key}")])) as ArrayRef;
+        group_values.intern(&[new_a, new_b], &mut groups)?;
+        assert!(group_values.map.capacity() > boundary_capacity);
+        assert_eq!(group_values.len(), (next_key + 1) as usize);
+
+        Ok(())
     }
 }
