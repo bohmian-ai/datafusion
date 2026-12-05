@@ -13,7 +13,9 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, Result};
-use datafusion_expr::{Aggregate, Expr, LogicalPlan, Projection, Volatility};
+use datafusion_expr::{
+    Aggregate, Expr, ExprSchemable, LogicalPlan, Projection, Volatility,
+};
 
 /// Optimizer rule that removes constant expressions from `GROUP BY` clause
 /// and places additional projection on top of aggregation, to preserve
@@ -57,13 +59,14 @@ impl OptimizerRule for EliminateGroupByConstant {
                             .enumerate()
                             .filter_map(|(i, expr)| {
                                 let unwrapped = unwrap_aliases(expr);
-                                if is_deterministic_of(
-                                    unwrapped,
-                                    &empty_columns,
-                                    proj.input.schema(),
-                                ) {
-                                    let (qualifier, field) =
-                                        proj.schema.qualified_field(i);
+                                let (qualifier, field) = proj.schema.qualified_field(i);
+                                if is_exact_grouping_type(field.data_type())
+                                    && is_deterministic_of(
+                                        unwrapped,
+                                        &empty_columns,
+                                        proj.input.schema(),
+                                    )
+                                {
                                     Some((
                                         Column::from((qualifier, field)),
                                         unwrapped.clone(),
@@ -126,6 +129,7 @@ impl OptimizerRule for EliminateGroupByConstant {
                                         proj.schema.qualified_field(i);
                                     let out_col = Column::from((qualifier, field));
                                     if !group_by_columns.contains(&out_col)
+                                        || !is_exact_grouping_type(field.data_type())
                                         || !is_deterministic_of(
                                             unwrapped,
                                             &src_keys,
@@ -289,10 +293,14 @@ fn is_exact_grouping_type(dt: &DataType) -> bool {
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
         | DataType::LargeListView(f)
-        | DataType::Map(f, _) => is_exact_grouping_type(f.data_type()),
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => is_exact_grouping_type(f.data_type()),
         DataType::Struct(fields) => {
             fields.iter().all(|f| is_exact_grouping_type(f.data_type()))
         }
+        DataType::Union(fields, _) => fields
+            .iter()
+            .all(|(_, f)| is_exact_grouping_type(f.data_type())),
         _ => true,
     }
 }
@@ -300,7 +308,9 @@ fn is_exact_grouping_type(dt: &DataType) -> bool {
 /// Checks if a GROUP BY expression is redundant (can be removed without
 /// changing grouping semantics). An expression is redundant if it is a
 /// deterministic function of constants and exact-equality columns already
-/// present as bare column references in the GROUP BY.
+/// present as bare column references in the GROUP BY, and its own result type
+/// also has exact grouping equality (so float normalization such as `-0.0` ->
+/// `+0.0` is never bypassed).
 fn is_redundant_group_expr(
     expr: &Expr,
     group_by_columns: &HashSet<&Column>,
@@ -310,7 +320,9 @@ fn is_redundant_group_expr(
     if matches!(expr, Expr::Column(_)) {
         return false;
     }
-    is_deterministic_of(expr, group_by_columns, input_schema)
+    expr.get_type(input_schema)
+        .is_ok_and(|dt| is_exact_grouping_type(&dt))
+        && is_deterministic_of(expr, group_by_columns, input_schema)
 }
 
 /// Returns true if `expr` is a deterministic expression whose only column
@@ -841,6 +853,95 @@ mod tests {
             panic!("expected Aggregate under Projection, got:\n{optimized}");
         };
         assert_eq!(agg.group_expr.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_eliminate_union_or_run_end_encoded_with_float_leaf() -> Result<()> {
+        use arrow::datatypes::{Field, Schema, UnionFields, UnionMode};
+        use datafusion_expr::logical_plan::table_scan;
+
+        let union_dt = DataType::Union(
+            UnionFields::try_new(
+                vec![0, 1],
+                vec![
+                    Field::new("i", DataType::Int32, true),
+                    Field::new("f", DataType::Float64, true),
+                ],
+            )?,
+            UnionMode::Dense,
+        );
+        let ree_dt = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Float32, true)),
+        );
+        assert!(!is_exact_grouping_type(&union_dt));
+        assert!(!is_exact_grouping_type(&ree_dt));
+
+        let schema = Schema::new(vec![
+            Field::new("u", union_dt, true),
+            Field::new("r", ree_dt, true),
+            Field::new("c", DataType::Int64, true),
+        ]);
+        let plan = table_scan(Some("t"), &schema, None)?
+            .aggregate(
+                vec![col("u"), col("u").is_null(), col("r"), col("r").is_null()],
+                vec![count(col("c"))],
+            )?
+            .build()?;
+
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized = crate::Optimizer::with_rules(rules).optimize(
+            plan.clone(),
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized, plan);
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_eliminate_float_result_from_integer_group_key() -> Result<()> {
+        use arrow::datatypes::{Field, Schema};
+        use datafusion_expr::{Cast, logical_plan::table_scan};
+
+        // `-CAST(i AS DOUBLE)` on integer `i = 0` normalizes `-0.0` -> `+0.0`
+        // inside `GROUP BY`, so it must NOT be lifted above `Aggregate` (either
+        // directly in `GROUP BY` or via a `Projection` below `Aggregate`).
+        let schema = Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("c", DataType::Int64, true),
+        ]);
+        let neg_float_expr =
+            -Expr::Cast(Cast::new(Box::new(col("i")), DataType::Float64));
+
+        // Direct expression in GROUP BY
+        let direct_plan = table_scan(Some("t"), &schema, None)?
+            .aggregate(vec![col("i"), neg_float_expr.clone()], vec![count(col("c"))])?
+            .build()?;
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized_direct = crate::Optimizer::with_rules(rules.clone()).optimize(
+            direct_plan.clone(),
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized_direct, direct_plan);
+
+        // Projected functional dependency below Aggregate
+        let projected_plan = table_scan(Some("t"), &schema, None)?
+            .project(vec![col("i"), neg_float_expr.alias("z"), col("c")])?
+            .aggregate(vec![col("i"), col("z")], vec![count(col("c"))])?
+            .build()?;
+        let optimized_projected = crate::Optimizer::with_rules(rules).optimize(
+            projected_plan.clone(),
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized_projected, projected_plan);
         Ok(())
     }
 }
