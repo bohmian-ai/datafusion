@@ -18,7 +18,7 @@
 
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use arrow::array::{ArrayRef, UInt32Array};
@@ -451,6 +451,13 @@ pub(super) fn can_use_two_level_bucket_merge(
 pub(super) struct TwoLevelMergeHub {
     receivers: Mutex<Vec<Option<DistributionReceiver<QueuedChunk>>>>,
     claimed_count: Mutex<usize>,
+    /// Number of currently live [`TwoLevelFinalHashAggregateStream`] consumers
+    /// holding a receiver from this hub.
+    active_consumers: AtomicUsize,
+    /// Records whether any consumer dropped before normal completion so the
+    /// last active consumer cleans up the hub even if other partitions were
+    /// never claimed.
+    early_drop_seen: AtomicBool,
     num_output_partitions: usize,
     cancelled: Arc<AtomicBool>,
     /// First fatal error or worker panic recorded by any Partial worker.
@@ -537,6 +544,8 @@ impl TwoLevelMergeHub {
         let hub = Arc::new(Self {
             receivers: Mutex::new(receivers),
             claimed_count: Mutex::new(0),
+            active_consumers: AtomicUsize::new(0),
+            early_drop_seen: AtomicBool::new(false),
             num_output_partitions,
             cancelled: Arc::clone(&cancelled),
             fatal_error: Arc::clone(&fatal_error),
@@ -657,6 +666,7 @@ impl TwoLevelMergeHub {
         let mut claimed = self.claimed_count.lock();
         *claimed += 1;
         let all_claimed = *claimed == self.num_output_partitions;
+        self.active_consumers.fetch_add(1, Ordering::AcqRel);
         Ok((rx, all_claimed))
     }
 }
@@ -956,10 +966,12 @@ fn record_fatal_error(
 
 /// Drop guard attached to each [`TwoLevelFinalHashAggregateStream`].
 ///
-/// If a consumer stream is dropped before normal completion (even when other
-/// partitions were never executed while the plan is still held), this guard
-/// detaches and cancels the shared [`TwoLevelMergeHub`] so workers stop and
-/// all unclaimed receivers, input streams, and reservations are released.
+/// Dropping one consumer early (for example when a partitioned `HashJoinExec`
+/// short-circuits an empty build partition) closes only that partition's
+/// receiver so sibling partitions continue receiving every row from Partial
+/// workers. Once the last active consumer drops after any early drop, this
+/// guard detaches and cancels the shared [`TwoLevelMergeHub`] so workers stop
+/// and all unclaimed receivers, input streams, and reservations are released.
 struct ConsumerCancelGuard {
     hub: Arc<TwoLevelMergeHub>,
     plan_hub_slot: Arc<Mutex<Option<Arc<TwoLevelMergeHub>>>>,
@@ -975,6 +987,11 @@ impl ConsumerCancelGuard {
 impl Drop for ConsumerCancelGuard {
     fn drop(&mut self) {
         if !self.completed {
+            self.hub.early_drop_seen.store(true, Ordering::Release);
+        }
+        if self.hub.active_consumers.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.hub.early_drop_seen.load(Ordering::Acquire)
+        {
             self.hub.cancel_and_detach(&self.plan_hub_slot);
         }
     }
@@ -4285,6 +4302,113 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_two_level_bucket_merge_partial_early_drop_does_not_truncate_siblings()
+    -> Result<()> {
+        // Regression test: when a parent operator (such as a partitioned
+        // HashJoinExec with empty build partitions) drops some Final partition
+        // streams early without polling them, sibling Final partitions must
+        // still receive 100% of their rows rather than having the shared
+        // TwoLevelMergeHub cancelled out from under them.
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let partitions: Vec<Vec<RecordBatch>> = (0..4)
+            .map(|p| {
+                let ids: Vec<i64> = (0..50).map(|i| p * 50 + i).collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(ids))],
+                )
+                .unwrap();
+                vec![batch]
+            })
+            .collect();
+
+        let num_out = 4_usize;
+        let input = TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_group_by =
+            PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".to_string())]);
+        let partial_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_group_by,
+            vec![],
+            vec![],
+            input,
+            Arc::clone(&schema),
+        )?);
+        let partial_schema = partial_agg.schema();
+        let repart = Arc::new(RepartitionExec::try_new(
+            partial_agg,
+            Partitioning::Hash(vec![col("id", &partial_schema)?], num_out),
+        )?);
+        let final_group_by = PhysicalGroupBy::new_single(vec![(
+            col("id", &partial_schema)?,
+            "id".to_string(),
+        )]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_group_by,
+            vec![],
+            vec![],
+            repart,
+            Arc::clone(&schema),
+        )?);
+
+        assert!(can_use_two_level_bucket_merge(&final_agg).is_some());
+
+        // Compute the exact expected keys routed to partitions 1 and 2 using
+        // REPARTITION_RANDOM_STATE.
+        let all_ids = Int64Array::from_iter_values(0..200_i64);
+        let mut hashes = vec![0_u64; 200];
+        create_hashes(
+            &[Arc::new(all_ids) as ArrayRef],
+            REPARTITION_RANDOM_STATE.random_state(),
+            &mut hashes,
+        )?;
+        let mut expected_p1_p2: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
+        for (id, &h) in hashes.iter().enumerate() {
+            let part = (h as usize) % num_out;
+            if part == 1 || part == 2 {
+                expected_p1_p2.insert(id as i64);
+            }
+        }
+        assert!(!expected_p1_p2.is_empty());
+
+        let pool = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        // Claim all 4 partitions, then immediately drop partitions 0 and 3
+        // without polling them (mirroring HashJoinExec on empty build sides).
+        let s0 = final_agg.execute(0, Arc::clone(&ctx))?;
+        let s1 = final_agg.execute(1, Arc::clone(&ctx))?;
+        let s2 = final_agg.execute(2, Arc::clone(&ctx))?;
+        let s3 = final_agg.execute(3, Arc::clone(&ctx))?;
+        drop(s0);
+        drop(s3);
+
+        // Partitions 1 and 2 must receive every single key routed to them.
+        let (b1, b2) = tokio::try_join!(
+            crate::common::collect(s1),
+            crate::common::collect(s2),
+        )?;
+        let mut actual_p1_p2: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
+        for batch in b1.into_iter().chain(b2) {
+            let ids = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            for i in 0..batch.num_rows() {
+                assert!(actual_p1_p2.insert(ids.value(i)));
+            }
+        }
+        assert_eq!(actual_p1_p2, expected_p1_p2);
         assert_eq!(pool.reserved(), 0);
         Ok(())
     }
