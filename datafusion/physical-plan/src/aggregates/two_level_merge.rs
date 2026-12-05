@@ -72,9 +72,24 @@ const SUB_BUCKET_SHIFT: u32 = 59;
 /// promotes from direct streaming merge into radix sub-bucketed merge.
 ///
 /// Low- and medium-cardinality partitions stay in direct streaming mode with
-/// zero extra buffering; high-cardinality partitions promote once their single
-/// table outgrows L2/L3 cache.
-const DEFAULT_RADIX_PROMOTION_THRESHOLD: usize = 65_536;
+/// zero extra buffering; high-cardinality fixed-width partitions with low
+/// reduction ratio (near-disjoint keys across workers) promote once their
+/// single table outgrows L3 cache.
+const DEFAULT_RADIX_PROMOTION_THRESHOLD: usize = 524_288;
+
+/// Returns whether every field in `schema` is fixed-width (no variable-length
+/// byte/string views, strings, binary, or nested containers) so radix scatter
+/// never copies or compacts variable-length buffers across sub-buckets.
+fn is_fixed_width_schema(schema: &arrow::datatypes::Schema) -> bool {
+    schema.fields().iter().all(|field| {
+        field.data_type().is_primitive()
+            || matches!(
+                field.data_type(),
+                arrow::datatypes::DataType::Boolean
+                    | arrow::datatypes::DataType::FixedSizeBinary(_)
+            )
+    })
+}
 
 /// Target staged row count before scattering into [`NUM_RADIX_SUB_BUCKETS`]
 /// sub-buckets (`32 * 1024 = 32,768` rows -> ~1,024 rows per sub-bucket).
@@ -661,12 +676,17 @@ async fn run_partial_worker(
         }
     };
 
+    let track_sub_buckets = is_fixed_width_schema(&stream.schema());
     let is_pow2 = num_output_partitions.is_power_of_two();
     let part_mask = (num_output_partitions - 1) as u64;
     let num_parts_u64 = num_output_partitions as u64;
     let mut hashes_buffer: Vec<u64> = Vec::new();
     let mut part_indices: Vec<Vec<u32>> = vec![Vec::new(); num_output_partitions];
-    let mut part_sub_buckets: Vec<Vec<u8>> = vec![Vec::new(); num_output_partitions];
+    let mut part_sub_buckets: Vec<Vec<u8>> = if track_sub_buckets {
+        vec![Vec::new(); num_output_partitions]
+    } else {
+        Vec::new()
+    };
     let mut open_partitions = vec![true; num_output_partitions];
     let mut open_count = num_output_partitions;
 
@@ -706,10 +726,8 @@ async fn run_partial_worker(
         }
 
         let est_per_part = (num_rows / num_output_partitions).saturating_add(16);
-        for (idx_vec, sub_vec) in part_indices.iter_mut().zip(part_sub_buckets.iter_mut())
-        {
+        for idx_vec in &mut part_indices {
             idx_vec.clear();
-            sub_vec.clear();
             if idx_vec.capacity() < est_per_part
                 && let Err(err) = idx_vec.try_reserve(est_per_part)
             {
@@ -721,30 +739,47 @@ async fn run_partial_worker(
                 );
                 return;
             }
-            if sub_vec.capacity() < est_per_part
-                && let Err(err) = sub_vec.try_reserve(est_per_part)
-            {
-                fail_and_cancel(
-                    &mut completion_guard,
-                    &DataFusionError::ResourcesExhausted(format!(
-                        "Failed to allocate partition sub-bucket buffer: {err}"
-                    )),
-                );
-                return;
+        }
+        if track_sub_buckets {
+            for sub_vec in &mut part_sub_buckets {
+                sub_vec.clear();
+                if sub_vec.capacity() < est_per_part
+                    && let Err(err) = sub_vec.try_reserve(est_per_part)
+                {
+                    fail_and_cancel(
+                        &mut completion_guard,
+                        &DataFusionError::ResourcesExhausted(format!(
+                            "Failed to allocate partition sub-bucket buffer: {err}"
+                        )),
+                    );
+                    return;
+                }
             }
         }
 
-        if is_pow2 {
+        if track_sub_buckets {
+            if is_pow2 {
+                for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
+                    let part = (hash & part_mask) as usize;
+                    part_indices[part].push(row_idx as u32);
+                    part_sub_buckets[part].push((hash >> SUB_BUCKET_SHIFT) as u8);
+                }
+            } else {
+                for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
+                    let part = (hash % num_parts_u64) as usize;
+                    part_indices[part].push(row_idx as u32);
+                    part_sub_buckets[part].push((hash >> SUB_BUCKET_SHIFT) as u8);
+                }
+            }
+        } else if is_pow2 {
             for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
                 let part = (hash & part_mask) as usize;
                 part_indices[part].push(row_idx as u32);
-                part_sub_buckets[part].push((hash >> SUB_BUCKET_SHIFT) as u8);
             }
         } else {
             for (row_idx, &hash) in hashes_buffer.iter().enumerate() {
                 let part = (hash % num_parts_u64) as usize;
                 part_indices[part].push(row_idx as u32);
-                part_sub_buckets[part].push((hash >> SUB_BUCKET_SHIFT) as u8);
             }
         }
 
@@ -753,7 +788,11 @@ async fn run_partial_worker(
                 continue;
             }
 
-            let sub_buckets = std::mem::take(&mut part_sub_buckets[p]);
+            let sub_buckets = if track_sub_buckets {
+                std::mem::take(&mut part_sub_buckets[p])
+            } else {
+                Vec::new()
+            };
             let sub_batch = if part_indices[p].len() == num_rows {
                 batch.clone()
             } else {
@@ -886,6 +925,7 @@ pub(crate) struct TwoLevelFinalHashAggregateStream {
     input_schema: SchemaRef,
     group_col_indices: Vec<usize>,
     radix_promotion_threshold: usize,
+    allow_variable_width_radix: bool,
     final_agg: AggregateExec,
     context: Arc<TaskContext>,
     partition: usize,
@@ -981,6 +1021,7 @@ impl TwoLevelFinalHashAggregateStream {
             input_schema,
             group_col_indices,
             radix_promotion_threshold: DEFAULT_RADIX_PROMOTION_THRESHOLD,
+            allow_variable_width_radix: false,
             final_agg: final_agg.clone(),
             context: Arc::clone(context),
             partition,
@@ -1049,17 +1090,24 @@ impl TwoLevelFinalHashAggregateStream {
     }
 
     /// Overrides the per-partition group threshold for radix sub-bucket
-    /// promotion (unit tests only).
+    /// promotion (unit tests only), also enabling variable-width radix testing.
     #[cfg(test)]
     fn with_radix_promotion_threshold(mut self, threshold: usize) -> Self {
         self.radix_promotion_threshold = threshold;
+        self.allow_variable_width_radix = true;
         self
     }
 
-    /// Returns whether extracted `take_state_batch()` columns can be normalized
-    /// back into `self.input_schema` layout (requiring `group_col_indices` to
-    /// form a permutation of `0..num_groups`).
+    /// Returns whether this partition is eligible for radix sub-bucket
+    /// promotion: all columns must be fixed-width (unless explicitly enabled
+    /// in unit tests) and `group_col_indices` must form a permutation of
+    /// `0..num_groups` so extracted `take_state_batch()` columns normalize
+    /// back into `self.input_schema` layout.
     fn can_promote_to_radix(&self) -> bool {
+        if !self.allow_variable_width_radix && !is_fixed_width_schema(&self.input_schema)
+        {
+            return false;
+        }
         let num_groups = self.group_col_indices.len();
         if self.input_schema.fields().len() < num_groups {
             return false;
@@ -1141,6 +1189,7 @@ impl TwoLevelFinalHashAggregateStream {
                 spill_context: self.new_spill_context()?,
             };
             let mut received_any_rows = false;
+            let mut direct_input_rows: usize = 0;
 
             while let Some(chunk) = self.rx.recv().await {
                 if let Some(err) = self.fatal_error.lock().as_ref() {
@@ -1158,14 +1207,18 @@ impl TwoLevelFinalHashAggregateStream {
                                 continue;
                             }
                             received_any_rows = true;
+                            direct_input_rows =
+                                direct_input_rows.saturating_add(batch.num_rows());
                             let timer = elapsed_compute.timer();
                             self.aggregate_or_spill(&batch, hash_table, spill_context)?;
+                            let distinct = hash_table.building_group_count();
                             let should_promote = can_promote
                                 && spill_context
                                     .as_ref()
                                     .is_none_or(|ctx| !ctx.has_spills())
-                                && hash_table.building_group_count()
-                                    >= self.radix_promotion_threshold;
+                                && distinct >= self.radix_promotion_threshold
+                                && (self.allow_variable_width_radix
+                                    || distinct.saturating_mul(2) >= direct_input_rows);
                             if should_promote {
                                 let state_batch = hash_table.take_state_batch()?;
                                 mode = FinalMergeMode::Radix(RadixPartitionState::new());
@@ -1189,7 +1242,12 @@ impl TwoLevelFinalHashAggregateStream {
                             }
                             received_any_rows = true;
                             let timer = elapsed_compute.timer();
-                            self.push_radix_batch(radix_state, batch, Some(sub_buckets))?;
+                            let precomputed = if sub_buckets.is_empty() {
+                                None
+                            } else {
+                                Some(sub_buckets)
+                            };
+                            self.push_radix_batch(radix_state, batch, precomputed)?;
                             timer.done();
                         }
                     },
@@ -1208,17 +1266,22 @@ impl TwoLevelFinalHashAggregateStream {
                                     hash_table,
                                     spill_context,
                                 } => {
+                                    direct_input_rows = direct_input_rows
+                                        .saturating_add(batch.num_rows());
                                     self.aggregate_or_spill(
                                         &batch,
                                         hash_table,
                                         spill_context,
                                     )?;
+                                    let distinct = hash_table.building_group_count();
                                     let should_promote = can_promote
                                         && spill_context
                                             .as_ref()
                                             .is_none_or(|ctx| !ctx.has_spills())
-                                        && hash_table.building_group_count()
-                                            >= self.radix_promotion_threshold;
+                                        && distinct >= self.radix_promotion_threshold
+                                        && (self.allow_variable_width_radix
+                                            || distinct.saturating_mul(2)
+                                                >= direct_input_rows);
                                     if should_promote {
                                         let state_batch =
                                             hash_table.take_state_batch()?;
