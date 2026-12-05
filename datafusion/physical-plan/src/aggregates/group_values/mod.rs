@@ -16,7 +16,10 @@ mod row;
 pub use row::GroupValuesRows;
 mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
-use multi_group_by::{GroupValuesClustered, GroupValuesColumn, GroupValuesTwoPrimitive};
+use multi_group_by::{
+    GroupValuesClustered, GroupValuesColumn, GroupValuesPackedU128,
+    GroupValuesTwoPrimitive,
+};
 
 pub(crate) use single_group_by::primitive::{GroupValuesPrimitive, HashValue};
 
@@ -83,6 +86,26 @@ pub trait GroupValues: Send {
     /// assigned. If a row has a new value, the next available group id is
     /// assigned.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
+
+    /// Calculates the group id for each input row of `cols` using caller-provided
+    /// 64-bit hashes, assigning new group ids as necessary.
+    ///
+    /// Callers must pass hashes with full 64-bit entropy across both low bucket
+    /// bits and high H2 control bits (for example, hashes produced by
+    /// `create_hashes` and remixed after partition/radix routing) and must use
+    /// the same hash function consistently across all batches interned into a
+    /// given [`GroupValues`] instance.
+    ///
+    /// Implementations that do not override this method fall back to
+    /// [`Self::intern`].
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        _hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        self.intern(cols, groups)
+    }
 
     /// Interns `cols` into `groups` while capping the total number of distinct
     /// groups at `max_groups`.
@@ -198,7 +221,8 @@ pub(crate) fn schema_supports_limited_intern(schema: &Schema) -> bool {
         }
     }
 
-    GroupValuesTwoPrimitive::supports_schema(schema)
+    GroupValuesPackedU128::supports_schema(schema)
+        || GroupValuesTwoPrimitive::supports_schema(schema)
         || multi_group_by::supported_schema(schema)
 }
 
@@ -247,6 +271,10 @@ pub fn new_group_values(
         }
     }
 
+    if GroupValuesPackedU128::supports_schema(schema.as_ref()) {
+        return Ok(Box::new(GroupValuesPackedU128::new(&schema)));
+    }
+
     if GroupValuesTwoPrimitive::supports_schema(schema.as_ref()) {
         return Ok(Box::new(GroupValuesTwoPrimitive::new(&schema)));
     }
@@ -269,7 +297,7 @@ mod tests {
     use arrow::array::{
         ArrayRef, AsArray, BooleanArray, Int32Array, StringArray, StringViewArray,
     };
-    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use datafusion_expr::{EmitTo, GroupSelection};
 
     use super::new_group_values;
@@ -427,11 +455,8 @@ mod tests {
     #[test]
     fn limited_intern_enforces_bound_across_single_and_multi_column_schemas() {
         // 1. Single-column integer (GroupValuesPrimitive)
-        let int_schema = Arc::new(Schema::new(vec![Field::new(
-            "k",
-            DataType::Int32,
-            true,
-        )]));
+        let int_schema =
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
         assert!(super::schema_supports_limited_intern(&int_schema));
         let mut gv = new_group_values(int_schema, &GroupClustering::None).unwrap();
         assert!(gv.supports_limited_intern());
@@ -450,12 +475,8 @@ mod tests {
         assert_eq!(groups, vec![0, 1, usize::MAX, usize::MAX, 0]);
 
         // Late duplicates of retained keys match; unseen keys remain skipped.
-        let batch2: ArrayRef = Arc::new(Int32Array::from(vec![
-            Some(20),
-            None,
-            Some(10),
-            Some(99),
-        ]));
+        let batch2: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(20), None, Some(10), Some(99)]));
         let skipped = gv.intern_limited(&[batch2], &mut groups, 2).unwrap();
         assert!(skipped);
         assert_eq!(gv.len(), 2);
@@ -463,11 +484,8 @@ mod tests {
 
         // 2. Single-column Utf8View (GroupValuesBytesView), covering inline,
         //    out-of-line (>12B), and NULL keys.
-        let view_schema = Arc::new(Schema::new(vec![Field::new(
-            "s",
-            DataType::Utf8View,
-            true,
-        )]));
+        let view_schema =
+            Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
         assert!(super::schema_supports_limited_intern(&view_schema));
         let mut gv = new_group_values(view_schema, &GroupClustering::None).unwrap();
         assert!(gv.supports_limited_intern());
@@ -505,9 +523,8 @@ mod tests {
         assert!(gv.supports_limited_intern());
 
         let k_arr: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 1, 4, 2]));
-        let s_arr: ArrayRef = Arc::new(StringViewArray::from(vec![
-            "a", "b", "c", "a", "d", "b",
-        ]));
+        let s_arr: ArrayRef =
+            Arc::new(StringViewArray::from(vec!["a", "b", "c", "a", "d", "b"]));
         let skipped = gv.intern_limited(&[k_arr, s_arr], &mut groups, 2).unwrap();
         assert!(skipped);
         assert_eq!(gv.len(), 2);
@@ -515,15 +532,159 @@ mod tests {
 
         // 4. Unsupported single-column Utf8 must NOT claim support or silently
         //    admit unbounded groups.
-        let utf8_schema = Arc::new(Schema::new(vec![Field::new(
-            "u",
-            DataType::Utf8,
-            true,
-        )]));
+        let utf8_schema =
+            Arc::new(Schema::new(vec![Field::new("u", DataType::Utf8, true)]));
         assert!(!super::schema_supports_limited_intern(&utf8_schema));
         let mut gv = new_group_values(utf8_schema, &GroupClustering::None).unwrap();
         assert!(!gv.supports_limited_intern());
         let u_arr: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
         assert!(gv.intern_limited(&[u_arr], &mut groups, 1).is_err());
+    }
+
+    #[test]
+    fn intern_with_hashes_matches_intern_across_implementations() {
+        use crate::aggregates::two_level_merge::mix_repartition_hash;
+        use crate::repartition::REPARTITION_RANDOM_STATE;
+        use arrow::array::Int64Array;
+        use datafusion_common::hash_utils::create_hashes;
+
+        fn assert_hashes_parity(schema: SchemaRef, batches: &[Vec<ArrayRef>]) {
+            let mut gv_ref =
+                new_group_values(Arc::clone(&schema), &GroupClustering::None).unwrap();
+            let mut gv_pre = new_group_values(schema, &GroupClustering::None).unwrap();
+            let mut g_ref = Vec::new();
+            let mut g_pre = Vec::new();
+            let mut hashes = Vec::new();
+
+            for batch in batches {
+                hashes.clear();
+                hashes.resize(batch[0].len(), 0);
+                create_hashes(
+                    batch,
+                    REPARTITION_RANDOM_STATE.random_state(),
+                    &mut hashes,
+                )
+                .unwrap();
+                for h in &mut hashes {
+                    *h = mix_repartition_hash(*h);
+                }
+
+                gv_ref.intern(batch, &mut g_ref).unwrap();
+                gv_pre
+                    .intern_with_hashes(batch, &hashes, &mut g_pre)
+                    .unwrap();
+                assert_eq!(g_pre, g_ref);
+                assert_eq!(gv_pre.len(), gv_ref.len());
+            }
+
+            let out_ref = gv_ref.emit(EmitTo::All).unwrap();
+            let out_pre = gv_pre.emit(EmitTo::All).unwrap();
+            assert_eq!(out_pre.len(), out_ref.len());
+            for (a, b) in out_pre.iter().zip(out_ref.iter()) {
+                assert_eq!(a.as_ref(), b.as_ref());
+            }
+        }
+
+        // 1. Single-column Int64 (GroupValuesPrimitive)
+        let prim_schema =
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let prim_b1: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![
+            Some(10),
+            None,
+            Some(-5),
+            Some(10),
+            Some(10_000_000_000),
+        ]))];
+        let prim_b2: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![
+            Some(10_000_000_000),
+            Some(42),
+            None,
+            Some(-5),
+        ]))];
+        assert_hashes_parity(prim_schema, &[prim_b1, prim_b2]);
+
+        // 2. Single-column Utf8View (GroupValuesBytesView: inline + outlined + nulls)
+        let view_schema = Arc::new(Schema::new(vec![Field::new(
+            "url",
+            DataType::Utf8View,
+            true,
+        )]));
+        let view_b1: Vec<ArrayRef> = vec![Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            Some("https://example.com/a/very/long/outlined/url/path/1"),
+            None,
+            Some("short"),
+            Some("https://example.com/a/very/long/outlined/url/path/2"),
+        ]))];
+        let view_b2: Vec<ArrayRef> = vec![Arc::new(StringViewArray::from(vec![
+            Some("https://example.com/a/very/long/outlined/url/path/1"),
+            None,
+            Some("new_inline"),
+            Some("https://example.com/a/very/long/outlined/url/path/2"),
+        ]))];
+        assert_hashes_parity(view_schema, &[view_b1, view_b2]);
+
+        // 3. Multi-column (Int64, Utf8View) & reordered (Utf8View, Int64) (GroupValuesColumn)
+        let col_schema = Arc::new(Schema::new(vec![
+            Field::new("uid", DataType::Int64, true),
+            Field::new("phrase", DataType::Utf8View, true),
+        ]));
+        let col_b1: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(1)])),
+            Arc::new(StringViewArray::from(vec![
+                Some("inline"),
+                Some("a very long outlined search phrase"),
+                None,
+                Some("inline"),
+            ])),
+        ];
+        let col_b2: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![Some(2), Some(3), None])),
+            Arc::new(StringViewArray::from(vec![
+                Some("a very long outlined search phrase"),
+                Some("another"),
+                None,
+            ])),
+        ];
+        assert_hashes_parity(col_schema, &[col_b1.clone(), col_b2.clone()]);
+
+        let reordered_col_schema = Arc::new(Schema::new(vec![
+            Field::new("phrase", DataType::Utf8View, true),
+            Field::new("uid", DataType::Int64, true),
+        ]));
+        assert_hashes_parity(
+            reordered_col_schema,
+            &[
+                vec![Arc::clone(&col_b1[1]), Arc::clone(&col_b1[0])],
+                vec![Arc::clone(&col_b2[1]), Arc::clone(&col_b2[0])],
+            ],
+        );
+
+        // 4. Multi-column packed u128 (Int64, Int32) & reordered (Int32, Int64)
+        let packed_schema = Arc::new(Schema::new(vec![
+            Field::new("watch_id", DataType::Int64, true),
+            Field::new("client_ip", DataType::Int32, true),
+        ]));
+        let p_b1: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![Some(100), None, Some(0), Some(100)])),
+            Arc::new(Int32Array::from(vec![Some(1), Some(0), None, Some(1)])),
+        ];
+        let p_b2: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![Some(0), None, Some(200)])),
+            Arc::new(Int32Array::from(vec![None, Some(0), Some(2)])),
+        ];
+        assert_hashes_parity(packed_schema, &[p_b1.clone(), p_b2.clone()]);
+
+        let reordered_packed_schema = Arc::new(Schema::new(vec![
+            Field::new("client_ip", DataType::Int32, true),
+            Field::new("watch_id", DataType::Int64, true),
+        ]));
+        assert_hashes_parity(
+            reordered_packed_schema,
+            &[
+                vec![Arc::clone(&p_b1[1]), Arc::clone(&p_b1[0])],
+                vec![Arc::clone(&p_b2[1]), Arc::clone(&p_b2[0])],
+            ],
+        );
     }
 }

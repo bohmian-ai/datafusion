@@ -4,6 +4,7 @@
 
 use crate::aggregates::group_values::GroupValues;
 use arrow::array::{Array, ArrayRef};
+use datafusion_common::internal_err;
 use datafusion_expr::{EmitTo, GroupSelection};
 use datafusion_physical_expr::binary_map::OutputType;
 use datafusion_physical_expr_common::binary_view_map::{
@@ -20,6 +21,9 @@ pub struct GroupValuesBytesView {
     map: ArrowBytesViewMap<usize>,
     /// The total number of groups so far (used to assign group_index)
     num_groups: usize,
+    /// True when the currently populated entries were inserted via
+    /// [`GroupValues::intern_with_hashes`] rather than internal hashing.
+    using_external_hashes: bool,
 }
 
 impl GroupValuesBytesView {
@@ -29,6 +33,7 @@ impl GroupValuesBytesView {
             // worth pre-allocating the hash table.
             map: ArrowBytesViewMap::with_capacity(output_type, INITIAL_MAP_CAPACITY),
             num_groups: 0,
+            using_external_hashes: false,
         }
     }
 }
@@ -40,9 +45,17 @@ impl GroupValues for GroupValuesBytesView {
         groups: &mut Vec<usize>,
     ) -> datafusion_common::Result<()> {
         assert_eq!(cols.len(), 1);
+        if !self.is_empty() && self.using_external_hashes {
+            return internal_err!(
+                "Cannot call intern on non-empty GroupValuesBytesView populated via intern_with_hashes"
+            );
+        }
 
         // look up / add entries in the table
         let arr = &cols[0];
+        if !arr.is_empty() {
+            self.using_external_hashes = false;
+        }
 
         groups.clear();
         self.map.insert_if_new(
@@ -65,6 +78,42 @@ impl GroupValues for GroupValuesBytesView {
         Ok(())
     }
 
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> datafusion_common::Result<()> {
+        assert_eq!(cols.len(), 1);
+        let arr = &cols[0];
+        assert_eq!(hashes.len(), arr.len());
+        if !self.is_empty() && !self.using_external_hashes {
+            return internal_err!(
+                "Cannot call intern_with_hashes on non-empty GroupValuesBytesView populated via intern"
+            );
+        }
+        if !arr.is_empty() {
+            self.using_external_hashes = true;
+        }
+
+        groups.clear();
+        self.map.insert_if_new_with_hashes(
+            arr,
+            hashes,
+            |_value| {
+                let group_idx = self.num_groups;
+                self.num_groups += 1;
+                group_idx
+            },
+            |group_idx| {
+                groups.push(group_idx);
+            },
+        );
+
+        assert_eq!(groups.len(), arr.len());
+        Ok(())
+    }
+
     fn supports_limited_intern(&self) -> bool {
         true
     }
@@ -76,7 +125,15 @@ impl GroupValues for GroupValuesBytesView {
         max_groups: usize,
     ) -> datafusion_common::Result<bool> {
         assert_eq!(cols.len(), 1);
+        if !self.is_empty() && self.using_external_hashes {
+            return internal_err!(
+                "Cannot call intern_limited on non-empty GroupValuesBytesView populated via intern_with_hashes"
+            );
+        }
         let arr = &cols[0];
+        if !arr.is_empty() {
+            self.using_external_hashes = false;
+        }
         groups.clear();
         let mut has_skipped = false;
         self.map.insert_if_new_limited(
@@ -113,29 +170,47 @@ impl GroupValues for GroupValuesBytesView {
 
     fn emit(&mut self, emit_to: EmitTo) -> datafusion_common::Result<Vec<ArrayRef>> {
         // Reset the map to default, and convert it into a single array
-        let map_contents = self.map.take().into_state();
+        let taken = self.map.take();
 
         let group_values = match emit_to {
             EmitTo::All => {
+                let map_contents = taken.into_state();
                 self.num_groups -= map_contents.len();
+                self.using_external_hashes = false;
                 map_contents
             }
             EmitTo::First(n) if n == self.len() => {
+                let map_contents = taken.into_state();
                 self.num_groups -= map_contents.len();
+                self.using_external_hashes = false;
                 map_contents
             }
             EmitTo::First(n) => {
-                // if we only wanted to take the first n, insert the rest back
-                // into the map we could potentially avoid this reallocation, at
-                // the expense of much more complex code.
+                // If we only wanted to take the first n, preserve the stored
+                // hashes for surviving entries when operating in external-hash
+                // mode so the hash domain stays consistent across partial emits.
                 // see https://github.com/apache/datafusion/issues/9195
+                let remaining_len = self.num_groups - n;
+                let remaining_hashes = self.using_external_hashes.then(|| {
+                    taken.collect_hashes_by_index(remaining_len, |group_idx| {
+                        group_idx.checked_sub(n)
+                    })
+                });
+                let map_contents = taken.into_state();
                 let emit_group_values = map_contents.slice(0, n);
-                let remaining_group_values =
-                    map_contents.slice(n, map_contents.len() - n);
+                let remaining_group_values = map_contents.slice(n, remaining_len);
 
                 self.num_groups = 0;
                 let mut group_indexes = Vec::with_capacity(remaining_group_values.len());
-                self.intern(&[remaining_group_values], &mut group_indexes)?;
+                if let Some(hashes) = remaining_hashes {
+                    self.intern_with_hashes(
+                        &[remaining_group_values],
+                        &hashes,
+                        &mut group_indexes,
+                    )?;
+                } else {
+                    self.intern(&[remaining_group_values], &mut group_indexes)?;
+                }
 
                 // Verify that the group indexes were assigned in the correct order
                 assert_eq!(0, group_indexes[0]);
@@ -165,6 +240,7 @@ impl GroupValues for GroupValuesBytesView {
         // capacity that `take` keeps for the emit path.
         self.map.clear_and_release();
         self.num_groups = 0;
+        self.using_external_hashes = false;
     }
 }
 
@@ -247,5 +323,82 @@ mod tests {
         group_values.intern(&[values], &mut groups).unwrap();
         assert_eq!(groups, vec![0, 1]);
         assert_eq!(group_values.len(), 2);
+    }
+
+    #[test]
+    fn intern_with_hashes_preserves_domain_across_emit_first() {
+        let mut group_values = GroupValuesBytesView::new(OutputType::Utf8View);
+        let initial: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("a"),
+            Some("b"),
+            None,
+            Some("long_outlined_string_value_for_emit_first"),
+        ]));
+        // Deliberately use synthetic external hashes distinct from RandomState.
+        let initial_hashes = [0x1111_u64, 0x2222_u64, 0x3333_u64, 0x4444_u64];
+        let mut groups = vec![];
+        group_values
+            .intern_with_hashes(&[initial], &initial_hashes, &mut groups)
+            .unwrap();
+        assert_eq!(groups, vec![0, 1, 2, 3]);
+
+        // Emit only "a"; "b", NULL, and the outlined string survive at indices 0, 1, 2.
+        let emitted = group_values.emit(EmitTo::First(1)).unwrap();
+        assert_eq!(emitted[0].len(), 1);
+        assert_eq!(group_values.len(), 3);
+
+        // Re-interning surviving keys with their original external hashes must
+        // map to existing groups 0, 1, 2 rather than allocating duplicates.
+        let repeat: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("b"),
+            None,
+            Some("long_outlined_string_value_for_emit_first"),
+        ]));
+        let repeat_hashes = [0x2222_u64, 0x9999_u64, 0x4444_u64];
+        group_values
+            .intern_with_hashes(&[repeat], &repeat_hashes, &mut groups)
+            .unwrap();
+        assert_eq!(groups, vec![0, 1, 2]);
+        assert_eq!(group_values.len(), 3);
+    }
+
+    #[test]
+    fn rejects_mixed_intern_and_intern_with_hashes_when_non_empty() {
+        let mut group_values = GroupValuesBytesView::new(OutputType::Utf8View);
+        let arr: ArrayRef = Arc::new(StringViewArray::from_iter_values(["a", "b"]));
+        let hashes = [0x1234_u64, 0x5678_u64];
+        let mut groups = vec![];
+
+        group_values
+            .intern_with_hashes(&[Arc::clone(&arr)], &hashes, &mut groups)
+            .unwrap();
+        assert!(
+            group_values
+                .intern(&[Arc::clone(&arr)], &mut groups)
+                .is_err()
+        );
+        assert!(
+            group_values
+                .intern_limited(&[Arc::clone(&arr)], &mut groups, 10)
+                .is_err()
+        );
+
+        // After emit(All), switching to ordinary intern succeeds, and mixing back fails.
+        group_values.emit(EmitTo::All).unwrap();
+        group_values
+            .intern(&[Arc::clone(&arr)], &mut groups)
+            .unwrap();
+        assert!(
+            group_values
+                .intern_with_hashes(&[Arc::clone(&arr)], &hashes, &mut groups)
+                .is_err()
+        );
+
+        // After clear_shrink, switching back to intern_with_hashes succeeds.
+        group_values.clear_shrink(0);
+        group_values
+            .intern_with_hashes(&[arr], &hashes, &mut groups)
+            .unwrap();
+        assert_eq!(groups, vec![0, 1]);
     }
 }

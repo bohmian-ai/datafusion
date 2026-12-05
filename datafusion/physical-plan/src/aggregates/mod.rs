@@ -1445,11 +1445,13 @@ impl AggregateExec {
             (Final | FinalPartitioned, GroupClusteringMode::None) => {
                 if let Some((repart, partial_agg)) = can_use_two_level_bucket_merge(self)
                 {
-                    StreamType::TwoLevelFinalHash(
-                        TwoLevelFinalHashAggregateStream::new(
-                            self, repart, partial_agg, context, partition,
-                        )?,
-                    )
+                    StreamType::TwoLevelFinalHash(TwoLevelFinalHashAggregateStream::new(
+                        self,
+                        repart,
+                        partial_agg,
+                        context,
+                        partition,
+                    )?)
                 } else {
                     StreamType::FinalHash(FinalHashAggregateStream::new(
                         self, context, partition,

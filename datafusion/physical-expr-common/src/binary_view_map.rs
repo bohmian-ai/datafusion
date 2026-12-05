@@ -299,6 +299,24 @@ where
         }
     }
 
+    /// Visits every entry currently stored in the table.
+    fn for_each_entry(&self, mut f: impl FnMut(&Entry<V>)) {
+        match self {
+            Self::Single(table) => {
+                for entry in table.iter() {
+                    f(entry);
+                }
+            }
+            Self::TwoLevel { buckets, .. } => {
+                for bucket in buckets.iter() {
+                    for entry in bucket.iter() {
+                        f(entry);
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns `true` if the table has promoted to two-level radix mode.
     #[cfg(test)]
     fn is_two_level(&self) -> bool {
@@ -573,11 +591,53 @@ where
         MP: FnMut(Option<&[u8]>) -> V,
         OP: FnMut(V),
     {
-        self.insert_if_new_with_limit(values, None, make_payload_fn, |maybe_payload| {
-            observe_payload_fn(
-                maybe_payload.expect("unbounded insert_if_new always produces a payload"),
-            );
-        });
+        self.insert_if_new_with_limit(
+            values,
+            None,
+            None,
+            make_payload_fn,
+            |maybe_payload| {
+                observe_payload_fn(
+                    maybe_payload
+                        .expect("unbounded insert_if_new always produces a payload"),
+                );
+            },
+        );
+    }
+
+    /// Inserts values from `values` into the map using caller-provided 64-bit
+    /// `hashes`, skipping internal `create_hashes` computation.
+    ///
+    /// Callers must pass hashes with full 64-bit entropy and must use the same
+    /// hash function consistently across all calls on this map instance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values.data_type()` does not match `self.output_type` or if
+    /// `hashes.len() != values.len()`.
+    pub fn insert_if_new_with_hashes<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        hashes: &[u64],
+        make_payload_fn: MP,
+        mut observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(V),
+    {
+        assert_eq!(hashes.len(), values.len());
+        self.insert_if_new_with_limit(
+            values,
+            Some(hashes),
+            None,
+            make_payload_fn,
+            |maybe_payload| {
+                observe_payload_fn(
+                    maybe_payload
+                        .expect("unbounded insert_if_new always produces a payload"),
+                );
+            },
+        );
     }
 
     /// Inserts values from `values` into the map while capping the total number
@@ -602,17 +662,20 @@ where
     {
         self.insert_if_new_with_limit(
             values,
+            None,
             Some(max_entries),
             make_payload_fn,
             observe_payload_fn,
         );
     }
 
-    /// Dispatches [`Self::insert_if_new`] and [`Self::insert_if_new_limited`] to
-    /// the typed `ByteViewType` implementation.
+    /// Dispatches [`Self::insert_if_new`], [`Self::insert_if_new_with_hashes`],
+    /// and [`Self::insert_if_new_limited`] to the typed `ByteViewType`
+    /// implementation.
     fn insert_if_new_with_limit<MP, OP>(
         &mut self,
         values: &ArrayRef,
+        precomputed_hashes: Option<&[u64]>,
         max_entries: Option<usize>,
         make_payload_fn: MP,
         observe_payload_fn: OP,
@@ -626,6 +689,7 @@ where
                 assert!(matches!(values.data_type(), DataType::BinaryView));
                 self.insert_if_new_inner::<MP, OP, BinaryViewType>(
                     values,
+                    precomputed_hashes,
                     max_entries,
                     make_payload_fn,
                     observe_payload_fn,
@@ -635,6 +699,7 @@ where
                 assert!(matches!(values.data_type(), DataType::Utf8View));
                 self.insert_if_new_inner::<MP, OP, StringViewType>(
                     values,
+                    precomputed_hashes,
                     max_entries,
                     make_payload_fn,
                     observe_payload_fn,
@@ -655,6 +720,7 @@ where
     fn insert_if_new_inner<MP, OP, B>(
         &mut self,
         values: &ArrayRef,
+        precomputed_hashes: Option<&[u64]>,
         max_entries: Option<usize>,
         mut make_payload_fn: MP,
         mut observe_payload_fn: OP,
@@ -663,14 +729,19 @@ where
         OP: FnMut(Option<V>),
         B: ByteViewType,
     {
-        // step 1: compute hashes
-        let batch_hashes = &mut self.hashes_buffer;
-        batch_hashes.clear();
-        batch_hashes.resize(values.len(), 0);
-        create_hashes([values], &self.random_state, batch_hashes)
-            // hash is supported for all types and create_hashes only
-            // returns errors for unsupported types
-            .unwrap();
+        // step 1: compute hashes (or reuse caller-provided hashes)
+        let hashes: &[u64] = if let Some(precomputed) = precomputed_hashes {
+            precomputed
+        } else {
+            let batch_hashes = &mut self.hashes_buffer;
+            batch_hashes.clear();
+            batch_hashes.resize(values.len(), 0);
+            create_hashes([values], &self.random_state, batch_hashes)
+                // hash is supported for all types and create_hashes only
+                // returns errors for unsupported types
+                .unwrap();
+            batch_hashes.as_slice()
+        };
 
         // step 2: insert each value into the set, if not already present
         let values = values.as_byte_view::<B>();
@@ -682,10 +753,10 @@ where
         let has_nulls = values.null_count() != 0;
 
         // Ensure lengths are equivalent
-        assert_eq!(values.len(), self.hashes_buffer.len());
+        assert_eq!(values.len(), hashes.len());
 
         for i in 0..values.len() {
-            if let Some(&next_hash) = self.hashes_buffer.get(i + PREFETCH_DISTANCE) {
+            if let Some(&next_hash) = hashes.get(i + PREFETCH_DISTANCE) {
                 self.map.prefetch(next_hash);
             }
             if has_data_buffers
@@ -705,7 +776,7 @@ where
             }
 
             let view_u128 = input_views[i];
-            let hash = self.hashes_buffer[i];
+            let hash = hashes[i];
 
             // handle null value via validity bitmap check
             if has_nulls && values.is_null(i) {
@@ -837,6 +908,26 @@ where
                 &self.in_progress[offset..offset + length]
             }
         }
+    }
+
+    /// Collects the stored 64-bit hash for every non-null entry whose payload
+    /// maps to a surviving output index via `index_fn`.
+    ///
+    /// Returns a vector of length `len` initialized to `0`, writing each
+    /// matched entry's stored hash at its mapped index. Slots corresponding to
+    /// `NULL` entries remain `0` because null handling does not consult hashes.
+    pub fn collect_hashes_by_index(
+        &self,
+        len: usize,
+        mut index_fn: impl FnMut(V) -> Option<usize>,
+    ) -> Vec<u64> {
+        let mut hashes = vec![0u64; len];
+        self.map.for_each_entry(|entry| {
+            if let Some(idx) = index_fn(entry.payload) {
+                hashes[idx] = entry.hash;
+            }
+        });
+        hashes
     }
 
     /// Converts this set into a `StringViewArray`, or `BinaryViewArray`,

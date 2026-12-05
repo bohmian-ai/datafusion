@@ -9,10 +9,10 @@ use arrow::array::{
     PrimitiveArray, cast::AsArray,
 };
 use arrow::datatypes::{DataType, i256};
-use datafusion_common::Result;
 use datafusion_common::float_semantics::normalize_float;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::split_vec_min_alloc;
+use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use half::f16;
@@ -280,6 +280,23 @@ fn grow_direct_for_key<N: HashValue>(
     }
 }
 
+/// Tracks the active hash domain of a non-empty [`GroupValuesPrimitive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimitiveHashDomain {
+    /// Table is empty; the next non-empty batch establishes the domain.
+    Unset,
+    /// Populated via ordinary `intern` / `intern_limited` (uses `self.random_state`).
+    Internal,
+    /// Populated via `intern_with_hashes` (uses caller-supplied hashes in `Hash`
+    /// mode, or direct array indexing in `Direct` mode).
+    External,
+    /// Populated via `intern_with_hashes` starting in `Direct` mode, which later
+    /// overflowed the direct-index range and fell back to `Hash` mode using
+    /// `self.random_state`. Subsequent `intern_with_hashes` calls continue using
+    /// `self.random_state` so the table stays in one consistent hash domain.
+    DirectFallbackToInternal,
+}
+
 /// A [`GroupValues`] storing a single column of primitive values.
 ///
 /// Uses an L1/L2-resident direct-indexed flat array (`Vec<u32>`) for bounded
@@ -298,6 +315,8 @@ pub struct GroupValuesPrimitive<T: ArrowPrimitiveType> {
     values: Vec<T::Native>,
     /// The random state used to generate hashes
     random_state: RandomState,
+    /// Active hash domain for the currently populated entries.
+    hash_domain: PrimitiveHashDomain,
 }
 
 impl<T: ArrowPrimitiveType> GroupValuesPrimitive<T>
@@ -320,6 +339,7 @@ where
             values: Vec::with_capacity(128),
             null_group: None,
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
+            hash_domain: PrimitiveHashDomain::Unset,
         }
     }
 
@@ -339,19 +359,16 @@ where
         self.map = PrimitiveGroupMap::Hash(table);
     }
 
-    /// Inserts or looks up a non-null key in hash-table mode.
+    /// Inserts or looks up a non-null key in hash-table mode using a
+    /// precomputed 64-bit `hash`.
     #[inline]
-    fn intern_hash_key(
+    fn intern_hash_key_with_hash(
         map: &mut HashTable<(usize, u64)>,
         values: &mut Vec<T::Native>,
-        random_state: &RandomState,
         key: T::Native,
+        hash: u64,
     ) -> usize {
-        // Fold equivalence-class duplicates (e.g. `-0.0` -> `+0.0`)
-        // so the bit-equal `is_eq` matches and the stored value is
-        // the canonical representative.
         let key = key.normalize_key();
-        let hash = key.hash(random_state);
         let insert = map.entry(
             hash,
             |&(g, h)| unsafe { hash == h && values.get_unchecked(g).is_eq(key) },
@@ -367,6 +384,19 @@ where
                 g
             }
         }
+    }
+
+    /// Inserts or looks up a non-null key in hash-table mode.
+    #[inline]
+    fn intern_hash_key(
+        map: &mut HashTable<(usize, u64)>,
+        values: &mut Vec<T::Native>,
+        random_state: &RandomState,
+        key: T::Native,
+    ) -> usize {
+        let key = key.normalize_key();
+        let hash = key.hash(random_state);
+        Self::intern_hash_key_with_hash(map, values, key, hash)
     }
 
     /// Inserts or looks up a non-null key in hash-table mode with a group cap.
@@ -407,20 +437,15 @@ where
             }
         }
     }
-}
-
-impl<T: ArrowPrimitiveType> GroupValues for GroupValuesPrimitive<T>
-where
-    T::Native: HashValue,
-{
-    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
-        assert_eq!(cols.len(), 1);
-        groups.clear();
-
-        let arr = cols[0].as_primitive::<T>();
-        let _ = groups.try_reserve(arr.len());
-
-        // Fast path: direct-indexed flat array for bounded integer domains.
+    /// Interns `arr` using direct-indexed mode, falling back to internal
+    /// hash-table mode if any key overflows the direct-index range.
+    ///
+    /// Returns `true` if a `Direct -> Hash` fallback occurred during this call.
+    fn intern_direct_or_fallback(
+        &mut self,
+        arr: &PrimitiveArray<T>,
+        groups: &mut Vec<usize>,
+    ) -> bool {
         let mut fallback_idx: Option<usize> = None;
         if let PrimitiveGroupMap::Direct { base, slots } = &mut self.map {
             if arr.null_count() == 0 {
@@ -534,46 +559,50 @@ where
                     }
                 }
             }
+        }
 
-            if let Some(start_idx) = fallback_idx {
-                self.fallback_to_hash();
-                let PrimitiveGroupMap::Hash(map) = &mut self.map else {
-                    unreachable!("fallback_to_hash sets PrimitiveGroupMap::Hash");
-                };
-                if arr.null_count() == 0 {
-                    for &key in &arr.values()[start_idx..] {
-                        let g = Self::intern_hash_key(
+        if let Some(start_idx) = fallback_idx {
+            self.fallback_to_hash();
+            let PrimitiveGroupMap::Hash(map) = &mut self.map else {
+                unreachable!("fallback_to_hash sets PrimitiveGroupMap::Hash");
+            };
+            if arr.null_count() == 0 {
+                for &key in &arr.values()[start_idx..] {
+                    let g = Self::intern_hash_key(
+                        map,
+                        &mut self.values,
+                        &self.random_state,
+                        key,
+                    );
+                    groups.push(g);
+                }
+            } else {
+                for v in arr.iter().skip(start_idx) {
+                    let g = match v {
+                        None => *self.null_group.get_or_insert_with(|| {
+                            let group_id = self.values.len();
+                            self.values.push(Default::default());
+                            group_id
+                        }),
+                        Some(key) => Self::intern_hash_key(
                             map,
                             &mut self.values,
                             &self.random_state,
                             key,
-                        );
-                        groups.push(g);
-                    }
-                } else {
-                    for v in arr.iter().skip(start_idx) {
-                        let g = match v {
-                            None => *self.null_group.get_or_insert_with(|| {
-                                let group_id = self.values.len();
-                                self.values.push(Default::default());
-                                group_id
-                            }),
-                            Some(key) => Self::intern_hash_key(
-                                map,
-                                &mut self.values,
-                                &self.random_state,
-                                key,
-                            ),
-                        };
-                        groups.push(g);
-                    }
+                        ),
+                    };
+                    groups.push(g);
                 }
             }
-            return Ok(());
+            return true;
         }
+        false
+    }
 
+    /// Interns `arr` into `PrimitiveGroupMap::Hash` using `self.random_state`.
+    fn intern_hash_internal(&mut self, arr: &PrimitiveArray<T>, groups: &mut Vec<usize>) {
         let PrimitiveGroupMap::Hash(map) = &mut self.map else {
-            unreachable!("Direct mode returned above");
+            unreachable!("intern_hash_internal requires PrimitiveGroupMap::Hash");
         };
         if arr.null_count() == 0 {
             for &key in arr.values().iter() {
@@ -599,6 +628,110 @@ where
                 groups.push(group_id);
             }
         }
+    }
+}
+
+impl<T: ArrowPrimitiveType> GroupValues for GroupValuesPrimitive<T>
+where
+    T::Native: HashValue,
+{
+    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        assert_eq!(cols.len(), 1);
+        if !self.is_empty()
+            && matches!(
+                self.hash_domain,
+                PrimitiveHashDomain::External
+                    | PrimitiveHashDomain::DirectFallbackToInternal
+            )
+        {
+            return internal_err!(
+                "Cannot call intern on non-empty GroupValuesPrimitive populated via intern_with_hashes"
+            );
+        }
+        groups.clear();
+
+        let arr = cols[0].as_primitive::<T>();
+        if !arr.is_empty() {
+            self.hash_domain = PrimitiveHashDomain::Internal;
+        }
+        let _ = groups.try_reserve(arr.len());
+
+        // Fast path: direct-indexed flat array for bounded integer domains.
+        if matches!(self.map, PrimitiveGroupMap::Direct { .. }) {
+            self.intern_direct_or_fallback(arr, groups);
+            return Ok(());
+        }
+
+        self.intern_hash_internal(arr, groups);
+        Ok(())
+    }
+
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        assert_eq!(cols.len(), 1);
+        let arr = cols[0].as_primitive::<T>();
+        assert_eq!(hashes.len(), arr.len());
+        if !self.is_empty() && self.hash_domain == PrimitiveHashDomain::Internal {
+            return internal_err!(
+                "Cannot call intern_with_hashes on non-empty GroupValuesPrimitive populated via intern"
+            );
+        }
+
+        groups.clear();
+        let _ = groups.try_reserve(arr.len());
+
+        // Keep direct-indexed mode when supported (ignoring the supplied hash
+        // hint while keys fit the direct array). If a key overflows direct
+        // indexing, `fallback_to_hash` rehashes existing keys with
+        // `self.random_state`, and `DirectFallbackToInternal` keeps subsequent
+        // `intern_with_hashes` calls in that same internal hash domain.
+        if matches!(self.map, PrimitiveGroupMap::Direct { .. }) {
+            if !arr.is_empty() && self.hash_domain == PrimitiveHashDomain::Unset {
+                self.hash_domain = PrimitiveHashDomain::External;
+            }
+            if self.intern_direct_or_fallback(arr, groups) {
+                self.hash_domain = PrimitiveHashDomain::DirectFallbackToInternal;
+            }
+            return Ok(());
+        }
+
+        if self.hash_domain == PrimitiveHashDomain::DirectFallbackToInternal {
+            self.intern_hash_internal(arr, groups);
+            return Ok(());
+        }
+
+        if !arr.is_empty() {
+            self.hash_domain = PrimitiveHashDomain::External;
+        }
+
+        let PrimitiveGroupMap::Hash(map) = &mut self.map else {
+            unreachable!("Direct mode handled above");
+        };
+        if arr.null_count() == 0 {
+            for (&key, &hash) in arr.values().iter().zip(hashes.iter()) {
+                let group_id =
+                    Self::intern_hash_key_with_hash(map, &mut self.values, key, hash);
+                groups.push(group_id);
+            }
+        } else {
+            for (v, &hash) in arr.iter().zip(hashes.iter()) {
+                let group_id = match v {
+                    None => *self.null_group.get_or_insert_with(|| {
+                        let group_id = self.values.len();
+                        self.values.push(Default::default());
+                        group_id
+                    }),
+                    Some(key) => {
+                        Self::intern_hash_key_with_hash(map, &mut self.values, key, hash)
+                    }
+                };
+                groups.push(group_id);
+            }
+        }
         Ok(())
     }
 
@@ -613,8 +746,22 @@ where
         max_groups: usize,
     ) -> Result<bool> {
         assert_eq!(cols.len(), 1);
+        if !self.is_empty()
+            && matches!(
+                self.hash_domain,
+                PrimitiveHashDomain::External
+                    | PrimitiveHashDomain::DirectFallbackToInternal
+            )
+        {
+            return internal_err!(
+                "Cannot call intern_limited on non-empty GroupValuesPrimitive populated via intern_with_hashes"
+            );
+        }
         groups.clear();
         let arr = cols[0].as_primitive::<T>();
+        if !arr.is_empty() {
+            self.hash_domain = PrimitiveHashDomain::Internal;
+        }
         let _ = groups.try_reserve(arr.len());
         let mut has_skipped = false;
 
@@ -842,6 +989,7 @@ where
                         }
                     }
                 }
+                self.hash_domain = PrimitiveHashDomain::Unset;
                 build_primitive(std::mem::take(&mut self.values), self.null_group.take())
             }
             EmitTo::First(n) => {
@@ -941,7 +1089,12 @@ where
                     Some(_) => self.null_group.take(),
                     None => None,
                 };
-                build_primitive(split_vec_min_alloc(&mut self.values, n), null_group)
+                let emitted =
+                    build_primitive(split_vec_min_alloc(&mut self.values, n), null_group);
+                if self.values.is_empty() {
+                    self.hash_domain = PrimitiveHashDomain::Unset;
+                }
+                emitted
             }
         };
 
@@ -1000,8 +1153,9 @@ where
             }
         }
 
-        // Reset the null group index
+        // Reset the null group index and hash domain
         self.null_group = None;
+        self.hash_domain = PrimitiveHashDomain::Unset;
     }
 }
 
@@ -1387,6 +1541,65 @@ mod tests {
         assert!(!skipped2);
         assert_eq!(groups, vec![0, 1]);
         assert!(matches!(gv_lim.map, PrimitiveGroupMap::Hash(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn intern_with_hashes_retains_direct_indexing_and_handles_fallback() -> Result<()> {
+        // Int8 stays in Direct mode across intern_with_hashes batches.
+        let mut gv_i8 = GroupValuesPrimitive::<Int8Type>::new(DataType::Int8);
+        let mut groups = Vec::new();
+        let arr_i8: ArrayRef =
+            Arc::new(Int8Array::from(vec![Some(-5), Some(42), None, Some(-5)]));
+        gv_i8.intern_with_hashes(&[arr_i8], &[11, 22, 33, 44], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 2, 0]);
+        assert!(matches!(gv_i8.map, PrimitiveGroupMap::Direct { .. }));
+
+        // Dense Int32 stays in Direct mode, then falls back cleanly to Hash on
+        // an out-of-range key and remains exact on subsequent intern_with_hashes batches.
+        let mut gv_i32 = GroupValuesPrimitive::<Int32Type>::new(DataType::Int32);
+        let dense: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(1)]));
+        gv_i32.intern_with_hashes(&[dense], &[101, 202, 303, 101], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 2, 0]);
+        assert!(matches!(gv_i32.map, PrimitiveGroupMap::Direct { .. }));
+
+        // Trigger Direct -> Hash fallback via out-of-range key.
+        let wide: ArrayRef = Arc::new(Int32Array::from(vec![Some(2), Some(10_000_000)]));
+        gv_i32.intern_with_hashes(&[wide], &[202, 404], &mut groups)?;
+        assert_eq!(groups, vec![1, 3]);
+        assert!(matches!(gv_i32.map, PrimitiveGroupMap::Hash(_)));
+
+        // Subsequent intern_with_hashes batches must match existing keys accurately
+        // even with arbitrary supplied hashes (internal hash domain is consistent).
+        let follow_up: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(10_000_000),
+            Some(1),
+            None,
+            Some(20_000_000),
+            Some(2),
+        ]));
+        gv_i32.intern_with_hashes(&[follow_up], &[9, 8, 7, 6, 5], &mut groups)?;
+        assert_eq!(groups, vec![3, 0, 2, 4, 1]);
+        assert_eq!(gv_i32.len(), 5);
+
+        // Mixing ordinary intern while non-empty is rejected.
+        let probe: ArrayRef = Arc::new(Int32Array::from(vec![Some(1)]));
+        assert!(gv_i32.intern(&[Arc::clone(&probe)], &mut groups).is_err());
+        assert!(gv_i32.intern_limited(&[probe], &mut groups, 10).is_err());
+
+        // EmitTo::All resets domain, allowing ordinary intern and rejecting mixed calls.
+        let emitted = gv_i32.emit(EmitTo::All)?;
+        assert_eq!(emitted[0].len(), 5);
+        let ordinary: ArrayRef = Arc::new(Int32Array::from(vec![Some(7), Some(8)]));
+        gv_i32.intern(&[Arc::clone(&ordinary)], &mut groups)?;
+        assert_eq!(groups, vec![0, 1]);
+        assert!(
+            gv_i32
+                .intern_with_hashes(&[ordinary], &[1, 2], &mut groups)
+                .is_err()
+        );
 
         Ok(())
     }

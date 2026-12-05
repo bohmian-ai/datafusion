@@ -265,6 +265,23 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         aggregate_fn: AggregateBatchFn,
         accumulator_phase: AccumulatorPhase,
     ) -> Result<()> {
+        self.aggregate_batch_inner_with_hashes(
+            batch,
+            None,
+            aggregate_fn,
+            accumulator_phase,
+        )
+    }
+
+    /// Aggregates one input batch using optional caller-provided 64-bit group
+    /// key hashes to skip redundant hashing when `precomputed_hashes` is `Some`.
+    pub(super) fn aggregate_batch_inner_with_hashes(
+        &mut self,
+        batch: &RecordBatch,
+        precomputed_hashes: Option<&[u64]>,
+        aggregate_fn: AggregateBatchFn,
+        accumulator_phase: AccumulatorPhase,
+    ) -> Result<()> {
         if let Some(max_groups) = self.frozen_groups_limit {
             return self.aggregate_batch_limited_groups(
                 batch,
@@ -278,12 +295,22 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
         let state = self.state.building_mut();
+        let use_hashes =
+            precomputed_hashes.filter(|_| evaluated_batch.grouping_set_args.len() == 1);
 
         for group_values in &evaluated_batch.grouping_set_args {
             group_by_metrics.time_group_key_preparation(|| {
-                state
-                    .group_values
-                    .intern(group_values, &mut state.batch_group_indices)
+                if let Some(hashes) = use_hashes {
+                    state.group_values.intern_with_hashes(
+                        group_values,
+                        hashes,
+                        &mut state.batch_group_indices,
+                    )
+                } else {
+                    state
+                        .group_values
+                        .intern(group_values, &mut state.batch_group_indices)
+                }
             })?;
 
             // Register groups from the full input. Each filtered aggregate compacts
@@ -406,8 +433,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .iter()
             .map(|col| arrow::compute::take(col.as_ref(), &take_indices, None))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let filtered_batch =
-            RecordBatch::try_new(batch.schema(), filtered_columns)?;
+        let filtered_batch = RecordBatch::try_new(batch.schema(), filtered_columns)?;
 
         let accumulator_args = group_by_metrics.time_aggregate_arguments(|| {
             state
@@ -499,6 +525,48 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             self.state = AggregateHashTableState::OutputtingMaterialized(output);
         }
         Ok(batch)
+    }
+
+    /// Emits all accumulated groups as a single [`RecordBatch`] while keeping
+    /// the table in the `Building` state with its group-values and accumulator
+    /// capacities preserved for reuse across subsequent radix sub-buckets.
+    ///
+    /// Returns `Ok(None)` if the table currently holds no groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key emission, accumulator evaluation, or
+    /// `RecordBatch` construction fails.
+    pub(super) fn emit_all_and_reset_inner(
+        &mut self,
+        materialize_accumulator_fn: MaterializeAccumulatorFn,
+        accumulator_phase: AccumulatorPhase,
+    ) -> Result<Option<RecordBatch>> {
+        let output_schema = Arc::clone(&self.output_schema);
+        let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
+        let group_by_metrics = self.group_by_metrics.clone();
+        let state = self.state.building_mut();
+        if state.group_values.is_empty() {
+            return Ok(None);
+        }
+
+        let emit_to = EmitTo::All;
+        let columns = group_by_metrics.time_emitting(|| {
+            let mut columns = state.group_values.emit(emit_to)?;
+            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                columns.extend(accumulator_metrics.time(
+                    idx,
+                    accumulator_phase,
+                    || materialize_accumulator_fn(acc, emit_to),
+                )?);
+            }
+            Ok::<_, datafusion_common::DataFusionError>(columns)
+        })?;
+
+        let batch = RecordBatch::try_new(output_schema, columns)?;
+        debug_assert!(batch.num_rows() > 0);
+        self.has_accumulated_state = false;
+        Ok(Some(batch))
     }
 
     pub(in crate::aggregates) fn memory_size(&self) -> usize {

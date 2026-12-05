@@ -101,9 +101,10 @@ impl PrimWidth {
         match dt {
             DataType::Int8 | DataType::UInt8 => Some(Self::W1),
             DataType::Int16 | DataType::UInt16 => Some(Self::W2),
-            DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Time32(_) => {
-                Some(Self::W4)
-            }
+            DataType::Int32
+            | DataType::UInt32
+            | DataType::Date32
+            | DataType::Time32(_) => Some(Self::W4),
             DataType::Int64
             | DataType::UInt64
             | DataType::Date64
@@ -475,10 +476,7 @@ fn prefetch_read<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
     unsafe {
-        std::arch::x86_64::_mm_prefetch(
-            ptr.cast::<i8>(),
-            std::arch::x86_64::_MM_HINT_T0,
-        );
+        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ptr;
@@ -633,7 +631,10 @@ impl U128GroupTable {
             Self::Single(t) => t.allocation_size(),
             Self::TwoLevel { buckets, .. } => {
                 size_of::<[HashTable<U128Entry>; NUM_BUCKETS]>()
-                    + buckets.iter().map(HashTable::allocation_size).sum::<usize>()
+                    + buckets
+                        .iter()
+                        .map(HashTable::allocation_size)
+                        .sum::<usize>()
             }
         }
     }
@@ -706,11 +707,9 @@ impl U128GroupTable {
                     found.group_idx
                 } else {
                     let group_idx = make_group_idx();
-                    bucket.insert_unique(
-                        sub_hash,
-                        U128Entry { key, group_idx },
-                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
-                    );
+                    bucket.insert_unique(sub_hash, U128Entry { key, group_idx }, |e| {
+                        two_level_sub_hash(hash_u128(e.key, random_state))
+                    });
                     *len += 1;
                     group_idx
                 }
@@ -785,11 +784,9 @@ impl U128GroupTable {
                     Some(found.group_idx)
                 } else if can_insert {
                     let group_idx = make_group_idx();
-                    bucket.insert_unique(
-                        sub_hash,
-                        U128Entry { key, group_idx },
-                        |e| two_level_sub_hash(hash_u128(e.key, random_state)),
-                    );
+                    bucket.insert_unique(sub_hash, U128Entry { key, group_idx }, |e| {
+                        two_level_sub_hash(hash_u128(e.key, random_state))
+                    });
                     *len += 1;
                     Some(group_idx)
                 } else {
@@ -933,10 +930,10 @@ impl GroupValuesTwoPrimitive {
         assert_eq!(schema.fields().len(), 2);
         let dt0 = schema.field(0).data_type().clone();
         let dt1 = schema.field(1).data_type().clone();
-        let width0 =
-            PrimWidth::from_data_type(&dt0).expect("column 0 must be supported primitive");
-        let width1 =
-            PrimWidth::from_data_type(&dt1).expect("column 1 must be supported primitive");
+        let width0 = PrimWidth::from_data_type(&dt0)
+            .expect("column 0 must be supported primitive");
+        let width1 = PrimWidth::from_data_type(&dt1)
+            .expect("column 1 must be supported primitive");
         Self {
             col0: PrimitiveColumnStorage::new(dt0, width0),
             col1: PrimitiveColumnStorage::new(dt1, width1),
@@ -1334,7 +1331,10 @@ impl GroupValues for GroupValuesTwoPrimitive {
         }
     }
 
-    fn values_preserving(&mut self, selection: GroupSelection<'_>) -> Result<Vec<ArrayRef>> {
+    fn values_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
         selection.validate_num_groups(self.len())?;
         Ok(vec![
             self.col0.values_preserving(selection)?,
@@ -1457,7 +1457,13 @@ mod tests {
         );
         assert_eq!(
             rest[1].as_primitive::<Int32Type>(),
-            &Int32Array::from(vec![Some(10), None, Some(i32::MIN), Some(i32::MAX), Some(10)])
+            &Int32Array::from(vec![
+                Some(10),
+                None,
+                Some(i32::MIN),
+                Some(i32::MAX),
+                Some(10)
+            ])
         );
         assert!(gv.is_empty());
     }
@@ -1471,7 +1477,9 @@ mod tests {
         let mut gv = GroupValuesTwoPrimitive::new(&schema);
         let n = TWO_LEVEL_THRESHOLD + 2_000;
         let c0: ArrayRef = Arc::new(Int64Array::from_iter_values(0..n as i64));
-        let c1: ArrayRef = Arc::new(Date32Array::from_iter_values((0..n as i32).map(|i| i % 365)));
+        let c1: ArrayRef = Arc::new(Date32Array::from_iter_values(
+            (0..n as i32).map(|i| i % 365),
+        ));
 
         let mut groups = Vec::new();
         gv.intern(&[Arc::clone(&c0), Arc::clone(&c1)], &mut groups)
@@ -1488,8 +1496,14 @@ mod tests {
         assert_eq!(gv.len(), n);
 
         let emitted = gv.emit(EmitTo::All).unwrap();
-        assert_eq!(emitted[0].as_primitive::<Int64Type>(), c0.as_primitive::<Int64Type>());
-        assert_eq!(emitted[1].as_primitive::<Date32Type>(), c1.as_primitive::<Date32Type>());
+        assert_eq!(
+            emitted[0].as_primitive::<Int64Type>(),
+            c0.as_primitive::<Int64Type>()
+        );
+        assert_eq!(
+            emitted[1].as_primitive::<Date32Type>(),
+            c1.as_primitive::<Date32Type>()
+        );
         assert!(!gv.table.is_two_level());
     }
 
@@ -1521,7 +1535,8 @@ mod tests {
         let c0: ArrayRef = Arc::new(arrow::array::UInt64Array::from_iter_values(
             (0..n as u64).map(|b| b.wrapping_mul(TWO_LEVEL_HASH_MIX)),
         ));
-        let c1: ArrayRef = Arc::new(arrow::array::UInt64Array::from_iter_values(0..n as u64));
+        let c1: ArrayRef =
+            Arc::new(arrow::array::UInt64Array::from_iter_values(0..n as u64));
 
         // First insert a pre-promotion slice.
         let mut groups = Vec::new();
@@ -1539,8 +1554,11 @@ mod tests {
         assert_eq!(gv.len(), 1_024);
 
         // Insert the remainder to trigger two-level promotion.
-        gv.intern(&[c0.slice(1_024, n - 1_024), c1.slice(1_024, n - 1_024)], &mut groups)
-            .unwrap();
+        gv.intern(
+            &[c0.slice(1_024, n - 1_024), c1.slice(1_024, n - 1_024)],
+            &mut groups,
+        )
+        .unwrap();
         assert!(gv.table.is_two_level());
         assert_eq!(gv.len(), n);
         assert_eq!(groups, (1_024..n).collect::<Vec<_>>());
@@ -1562,7 +1580,8 @@ mod tests {
         //    never allocate `col0_only` or `col1_only`.
         let mut gv = GroupValuesTwoPrimitive::new(&schema);
         let c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(2), None]));
-        let c1: ArrayRef = Arc::new(Int32Array::from(vec![None, Some(10), None, Some(20)]));
+        let c1: ArrayRef =
+            Arc::new(Int32Array::from(vec![None, Some(10), None, Some(20)]));
         let mut groups = Vec::new();
         let skipped = gv.intern_limited(&[c0, c1], &mut groups, 0).unwrap();
         assert!(skipped);
@@ -1589,7 +1608,8 @@ mod tests {
         let alloc_before = gv0.col0_only.allocation_size();
 
         // Duplicate hits at exact capacity (both `intern` and `intern_limited`).
-        let dup_c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some((cap0 - 1) as i64)]));
+        let dup_c0: ArrayRef =
+            Arc::new(Int64Array::from(vec![Some(0), Some((cap0 - 1) as i64)]));
         let dup_c1: ArrayRef = Arc::new(Int32Array::from(vec![None, None]));
         gv0.intern(&[Arc::clone(&dup_c0), Arc::clone(&dup_c1)], &mut groups)
             .unwrap();
@@ -1599,7 +1619,9 @@ mod tests {
         // Capped miss + duplicate hit at exact capacity.
         let cap_c0: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some(999_999)]));
         let cap_c1: ArrayRef = Arc::new(Int32Array::from(vec![None, None]));
-        let skipped = gv0.intern_limited(&[cap_c0, cap_c1], &mut groups, cap0).unwrap();
+        let skipped = gv0
+            .intern_limited(&[cap_c0, cap_c1], &mut groups, cap0)
+            .unwrap();
         assert!(skipped);
         assert_eq!(groups, vec![0, usize::MAX]);
         assert_eq!(gv0.col0_only.allocation_size(), alloc_before);
@@ -1621,14 +1643,17 @@ mod tests {
         let alloc_before = gv1.col1_only.allocation_size();
 
         let dup_c0: ArrayRef = Arc::new(Int64Array::from(vec![None, None]));
-        let dup_c1: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), Some((cap1 - 1) as i32)]));
+        let dup_c1: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(0), Some((cap1 - 1) as i32)]));
         gv1.intern(&[dup_c0, dup_c1], &mut groups).unwrap();
         assert_eq!(groups, vec![0, cap1 - 1]);
         assert_eq!(gv1.col1_only.allocation_size(), alloc_before);
 
         let cap_c0: ArrayRef = Arc::new(Int64Array::from(vec![None, None]));
         let cap_c1: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), Some(999_999)]));
-        let skipped = gv1.intern_limited(&[cap_c0, cap_c1], &mut groups, cap1).unwrap();
+        let skipped = gv1
+            .intern_limited(&[cap_c0, cap_c1], &mut groups, cap1)
+            .unwrap();
         assert!(skipped);
         assert_eq!(groups, vec![0, usize::MAX]);
         assert_eq!(gv1.col1_only.allocation_size(), alloc_before);
