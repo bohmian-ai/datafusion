@@ -27,7 +27,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow_select::take::take_record_batch;
-use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::hash_utils::{create_hashes, create_local_hashes};
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::spill_file::SpillFile;
@@ -119,15 +119,47 @@ const RADIX_STAGING_TARGET_ROWS: usize = NUM_RADIX_SUB_BUCKETS * 1024;
 /// variable-length string batches do not retain large shared buffers.
 const RADIX_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Number of raw input rows sampled on the first worker to classify a query as
-/// low-cardinality (`StreamingTwoLevel`) vs high-cardinality (`DirectRadix`).
+/// Total raw input rows targeted by the cross-worker stratified cardinality
+/// probe to classify a query as low-cardinality (`StreamingTwoLevel`) vs
+/// high-cardinality (`DirectRadix`).
 const CARDINALITY_SAMPLE_ROWS: usize = 4_096;
 
-/// Distinct-key ratio threshold (`distinct / rows >= 15 / 100`) above which the
-/// hub routes execution through the Direct 512-Bucket Radix Engine instead of
-/// building giant Partial hash tables.
-const DIRECT_RADIX_MIN_DISTINCT_NUMERATOR: usize = 15;
+/// Maximum number of input workers sampled in the cross-worker stratified
+/// cardinality probe (`8 * 512 = 4,096` rows across 8 distinct stripes/files).
+const PROBE_MAX_WORKERS: usize = 8;
+
+/// Sample rows contributed per worker when `num_input_partitions >= PROBE_MAX_WORKERS`.
+const PROBE_ROWS_PER_WORKER: usize = 512;
+
+/// Minimum number of contributing workers before an early `DirectRadix`
+/// classification can trigger once the distinct ratio exceeds the threshold.
+const PROBE_EARLY_DECIDE_MIN_WORKERS: usize = 4;
+
+/// Distinct-key ratio threshold (`distinct / rows >= 15 / 100`) for fixed-width
+/// schemas above which the hub routes execution through the Direct Radix Engine.
+const DIRECT_RADIX_FIXED_WIDTH_MIN_DISTINCT_NUMERATOR: usize = 15;
+
+/// Distinct-key ratio threshold (`distinct / rows >= 20 / 100`) for
+/// variable-length schemas (`Utf8View`, `BinaryView`, `Utf8`, etc.) so
+/// low-reduction string queries stay on `StreamingTwoLevel` while
+/// high-cardinality string queries enter the Direct Radix Engine.
+const DIRECT_RADIX_VARIABLE_WIDTH_MIN_DISTINCT_NUMERATOR: usize = 20;
+
+/// Common denominator for [`DIRECT_RADIX_FIXED_WIDTH_MIN_DISTINCT_NUMERATOR`]
+/// and [`DIRECT_RADIX_VARIABLE_WIDTH_MIN_DISTINCT_NUMERATOR`].
 const DIRECT_RADIX_MIN_DISTINCT_DENOMINATOR: usize = 100;
+
+/// Returns `true` when `distinct / total_rows >= min_distinct_numerator / 100`.
+#[inline]
+fn is_high_cardinality_ratio(
+    distinct: usize,
+    total_rows: usize,
+    min_distinct_numerator: usize,
+) -> bool {
+    total_rows > 0
+        && distinct.saturating_mul(DIRECT_RADIX_MIN_DISTINCT_DENOMINATOR)
+            >= total_rows.saturating_mul(min_distinct_numerator)
+}
 
 /// Per-bucket row flush threshold in [`DirectRadixScatterTable`].
 const DIRECT_BUCKET_FLUSH_ROWS: usize = 8_192;
@@ -230,11 +262,7 @@ pub(super) fn can_use_direct_radix_engine(
         return false;
     }
     let raw_schema = partial_agg.input.schema();
-    // Restrict DirectRadix to fixed-width schemas (primitive, temporal,
-    // boolean, FixedSizeBinary) so Phase 1 never copies multi-gigabyte raw
-    // variable-length string/binary payloads before aggregating.
-    is_fixed_width_schema(raw_schema.as_ref())
-        && supports_direct_radix_schema(raw_schema.as_ref())
+    supports_direct_radix_schema(raw_schema.as_ref())
 }
 
 /// Builds a synthetic `SinglePartitioned` [`AggregateExec`] matching
@@ -493,16 +521,35 @@ impl DirectRadixBucket {
     }
 }
 
-/// Shared coordinator state for the adaptive Direct 256-Bucket Radix Engine.
+/// Shared cross-worker stratified cardinality probe state.
+///
+/// Collects up to `probe_rows_per_worker` key hashes from up to
+/// `probe_target_workers` distinct input partitions before classifying a query
+/// as `StreamingTwoLevel` vs `DirectRadix`, preventing sorted-prefix blindness
+/// on a single partition.
+#[derive(Default)]
+struct CardinalityProbeState {
+    seen: HashSet<u64>,
+    total_rows: usize,
+    contributed_workers: usize,
+    finished_workers: usize,
+    saw_overflow: bool,
+}
+
+/// Shared coordinator state for the adaptive Direct Radix Engine.
 struct DirectRadixHubState {
-    /// Chosen execution mode, set once by the first worker with
-    /// `>= CARDINALITY_SAMPLE_ROWS` rows (or the last worker if every input
-    /// partition has fewer than `CARDINALITY_SAMPLE_ROWS` rows).
+    /// Chosen execution mode, set once the cross-worker stratified cardinality
+    /// probe collects enough samples (or all input workers finish probing).
     mode_decision: OnceLock<HubExecutionMode>,
     mode_notify: Notify,
-    /// Number of input workers that have not yet completed the initial
-    /// cardinality probe phase.
-    probe_pending_workers: AtomicUsize,
+    /// Shared stratified cardinality probe accumulator guarded by a mutex.
+    probe_state: Mutex<CardinalityProbeState>,
+    num_input_partitions: usize,
+    probe_target_workers: usize,
+    probe_rows_per_worker: usize,
+    probe_early_min_workers: usize,
+    probe_min_sample_rows: usize,
+    min_distinct_numerator: usize,
     /// Number of input workers that have not yet finished Phase 1.
     remaining_workers: AtomicUsize,
     /// Set to `true` once `remaining_workers` reaches zero.
@@ -544,6 +591,23 @@ impl DirectRadixHubState {
         let spill_compression = context.session_config().spill_compression();
         let raw_schema = partial_agg.input.schema();
 
+        let probe_target_workers = num_input_partitions.min(PROBE_MAX_WORKERS);
+        let probe_rows_per_worker = if num_input_partitions >= PROBE_MAX_WORKERS {
+            PROBE_ROWS_PER_WORKER
+        } else {
+            CARDINALITY_SAMPLE_ROWS.div_ceil(num_input_partitions.max(1))
+        };
+        let probe_early_min_workers =
+            num_input_partitions.min(PROBE_EARLY_DECIDE_MIN_WORKERS);
+        let probe_min_sample_rows = probe_early_min_workers
+            .saturating_mul(probe_rows_per_worker)
+            .min(CARDINALITY_SAMPLE_ROWS);
+        let min_distinct_numerator = if is_fixed_width_schema(raw_schema.as_ref()) {
+            DIRECT_RADIX_FIXED_WIDTH_MIN_DISTINCT_NUMERATOR
+        } else {
+            DIRECT_RADIX_VARIABLE_WIDTH_MIN_DISTINCT_NUMERATOR
+        };
+
         let mut raw_spill_managers = Vec::with_capacity(num_output_partitions);
         for p in 0..num_output_partitions {
             let mgr = SpillManager::new(
@@ -565,7 +629,13 @@ impl DirectRadixHubState {
         Self {
             mode_decision: OnceLock::new(),
             mode_notify: Notify::new(),
-            probe_pending_workers: AtomicUsize::new(num_input_partitions),
+            probe_state: Mutex::new(CardinalityProbeState::default()),
+            num_input_partitions,
+            probe_target_workers,
+            probe_rows_per_worker,
+            probe_early_min_workers,
+            probe_min_sample_rows,
+            min_distinct_numerator,
             remaining_workers: AtomicUsize::new(num_input_partitions),
             workers_done: AtomicBool::new(false),
             workers_done_notify: Notify::new(),
@@ -612,11 +682,109 @@ impl DirectRadixHubState {
         }
     }
 
+    /// Registers one worker's stratified sample hashes and decides the hub
+    /// execution mode once either `probe_target_workers` workers have
+    /// contributed, all input workers have finished probing, or at least
+    /// `probe_early_min_workers` workers already exceed the distinct-key
+    /// threshold.
+    ///
+    /// Publishes `mode_decision` while still holding `probe_state` (before
+    /// clearing `seen` and releasing the lock) so no concurrent worker can
+    /// observe a cleared `seen` set with an undecided mode, and wakes waiters
+    /// only after releasing the lock.
+    fn record_probe_sample(
+        &self,
+        sample_hashes: &[u64],
+        sample_rows: usize,
+        saw_overflow: bool,
+    ) {
+        let should_notify = {
+            let mut state = self.probe_state.lock();
+            state.finished_workers = state.finished_workers.saturating_add(1);
+            if self.mode_decision.get().is_some() {
+                if !state.seen.is_empty() {
+                    state.seen = HashSet::new();
+                }
+                return;
+            }
+            if saw_overflow {
+                state.saw_overflow = true;
+            }
+            if sample_rows > 0 {
+                state.contributed_workers = state.contributed_workers.saturating_add(1);
+                state.total_rows = state.total_rows.saturating_add(sample_rows);
+                state.seen.extend(sample_hashes.iter().copied());
+            }
+
+            let all_finished = state.finished_workers >= self.num_input_partitions;
+            let target_reached = state.contributed_workers >= self.probe_target_workers;
+            let has_min_rows =
+                state.total_rows >= self.probe_min_sample_rows || state.saw_overflow;
+            let high_card = has_min_rows
+                && is_high_cardinality_ratio(
+                    state.seen.len(),
+                    state.total_rows,
+                    self.min_distinct_numerator,
+                );
+            let early_high_card =
+                state.contributed_workers >= self.probe_early_min_workers && high_card;
+
+            if all_finished || target_reached || early_high_card {
+                let chosen = if high_card {
+                    HubExecutionMode::DirectRadix
+                } else {
+                    HubExecutionMode::StreamingTwoLevel
+                };
+                let published = self.mode_decision.set(chosen).is_ok();
+                state.seen = HashSet::new();
+                published
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.mode_notify.notify_waiters();
+        }
+    }
+
+    /// Marks one worker as having exited the probe phase without contributing
+    /// a sample (e.g., mode already decided, error, panic, or cancellation),
+    /// finalizing the mode decision if it was the last pending probe worker.
+    ///
+    /// Publishes `mode_decision` while holding `probe_state` and notifies
+    /// waiters after releasing the lock.
     fn mark_probe_finished(&self) {
-        if self.probe_pending_workers.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.mode_decision.get().is_none()
-        {
-            self.set_mode(HubExecutionMode::StreamingTwoLevel);
+        let should_notify = {
+            let mut state = self.probe_state.lock();
+            state.finished_workers = state.finished_workers.saturating_add(1);
+            if self.mode_decision.get().is_some() {
+                if !state.seen.is_empty() {
+                    state.seen = HashSet::new();
+                }
+                return;
+            }
+            if state.finished_workers >= self.num_input_partitions {
+                let has_min_rows =
+                    state.total_rows >= self.probe_min_sample_rows || state.saw_overflow;
+                let chosen = if has_min_rows
+                    && is_high_cardinality_ratio(
+                        state.seen.len(),
+                        state.total_rows,
+                        self.min_distinct_numerator,
+                    ) {
+                    HubExecutionMode::DirectRadix
+                } else {
+                    HubExecutionMode::StreamingTwoLevel
+                };
+                let published = self.mode_decision.set(chosen).is_ok();
+                state.seen = HashSet::new();
+                published
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.mode_notify.notify_waiters();
         }
     }
 
@@ -1510,14 +1678,14 @@ async fn run_adaptive_worker(
     };
 
     let raw_schema = raw_stream.schema();
+    let per_worker_target = direct_state.probe_rows_per_worker;
     let mut initial_batches: Vec<AccountedProbeBatch> = Vec::new();
     let mut overflow_batch: Option<RecordBatch> = None;
     let mut sampled_rows: usize = 0;
 
-    // Pull initial batches until either another worker has already decided the
-    // mode, this worker has collected >= CARDINALITY_SAMPLE_ROWS, or EOF.
-    while direct_state.mode_decision.get().is_none()
-        && sampled_rows < CARDINALITY_SAMPLE_ROWS
+    // Pull initial batches until either sibling workers have already decided
+    // the mode, this worker has collected >= `per_worker_target` rows, or EOF.
+    while direct_state.mode_decision.get().is_none() && sampled_rows < per_worker_target
     {
         if cancelled.load(Ordering::Acquire) {
             guard.completed_normally = true;
@@ -1549,8 +1717,8 @@ async fn run_adaptive_worker(
                         }
                         overflow_batch = Some(batch);
                         // Stop buffering probe batches under a tight spillable
-                        // pool; classify from what we have so far (including
-                        // this in-flight batch) without retaining more memory.
+                        // pool; contribute what we have so far (including this
+                        // in-flight batch) without retaining more memory.
                         break;
                     }
                     Err(err) => {
@@ -1567,19 +1735,11 @@ async fn run_adaptive_worker(
         }
     }
 
-    let total_probed_rows = sampled_rows
-        .saturating_add(overflow_batch.as_ref().map_or(0, RecordBatch::num_rows));
-    // If this worker is the first to accumulate >= CARDINALITY_SAMPLE_ROWS (or
-    // hit memory pressure while probing with an in-flight batch), classify
-    // cardinality in < 50 µs using a local HashSet<u64>. Small partitions that
-    // reach EOF with fewer rows defer the decision to sibling workers (falling
-    // back to StreamingTwoLevel if every partition is small).
-    if direct_state.mode_decision.get().is_none()
-        && (total_probed_rows >= CARDINALITY_SAMPLE_ROWS
-            || (overflow_batch.is_some() && total_probed_rows > 0))
-    {
-        let mut seen: HashSet<u64> =
-            HashSet::with_capacity(total_probed_rows.min(CARDINALITY_SAMPLE_ROWS));
+    if direct_state.mode_decision.get().is_none() {
+        let total_probed_rows = sampled_rows
+            .saturating_add(overflow_batch.as_ref().map_or(0, RecordBatch::num_rows));
+        let target_rows = total_probed_rows.min(per_worker_target);
+        let mut sample_hashes: Vec<u64> = Vec::with_capacity(target_rows);
         let mut hashes_buf: Vec<u64> = Vec::new();
         let mut counted: usize = 0;
         for batch in initial_batches
@@ -1587,10 +1747,10 @@ async fn run_adaptive_worker(
             .map(AccountedProbeBatch::batch)
             .chain(overflow_batch.iter())
         {
-            if counted >= CARDINALITY_SAMPLE_ROWS {
+            if counted >= target_rows {
                 break;
             }
-            let take_rows = batch.num_rows().min(CARDINALITY_SAMPLE_ROWS - counted);
+            let take_rows = batch.num_rows().min(target_rows - counted);
             let slice = if take_rows < batch.num_rows() {
                 batch.slice(0, take_rows)
             } else {
@@ -1616,7 +1776,10 @@ async fn run_adaptive_worker(
             };
             hashes_buf.clear();
             hashes_buf.resize(take_rows, 0);
-            if let Err(err) = create_hashes(
+            // Cardinality probing only counts distinct keys in a process-local
+            // `HashSet<u64>` and never routes rows to output partitions, so it
+            // can safely use hardware-accelerated local hashing.
+            if let Err(err) = create_local_hashes(
                 &group_arrays,
                 REPARTITION_RANDOM_STATE.random_state(),
                 &mut hashes_buf,
@@ -1624,25 +1787,19 @@ async fn run_adaptive_worker(
                 fail_and_cancel(&mut guard, &err);
                 return;
             }
-            for &h in &hashes_buf {
-                seen.insert(h);
-            }
+            sample_hashes.extend_from_slice(&hashes_buf);
             counted += take_rows;
         }
-        let is_high_card = seen
-            .len()
-            .saturating_mul(DIRECT_RADIX_MIN_DISTINCT_DENOMINATOR)
-            >= counted.saturating_mul(DIRECT_RADIX_MIN_DISTINCT_NUMERATOR);
-        let chosen = if is_high_card {
-            HubExecutionMode::DirectRadix
-        } else {
-            HubExecutionMode::StreamingTwoLevel
-        };
-        direct_state.set_mode(chosen);
+        guard.probe_finished = true;
+        direct_state.record_probe_sample(
+            &sample_hashes,
+            counted,
+            overflow_batch.is_some(),
+        );
+    } else {
+        guard.probe_finished = true;
+        direct_state.mark_probe_finished();
     }
-
-    guard.probe_finished = true;
-    direct_state.mark_probe_finished();
 
     let Some(mode) = direct_state.wait_for_mode(&cancelled).await else {
         guard.completed_normally = true;
@@ -1874,9 +2031,19 @@ fn scatter_raw_batch_and_flush(
     let part_mask = (num_parts - 1) as u64;
     let num_parts_u64 = num_parts as u64;
 
+    // Estimate average bytes per row so wide variable-length batches (e.g.,
+    // 64 KiB strings) are scattered in byte-bounded slices and flushed/spilled
+    // incrementally without spiking above `max_staging_bytes` or the memory pool.
+    let avg_row_bytes = batch.get_array_memory_size().div_ceil(total_rows).max(1);
+
     let mut offset = 0;
     while offset < total_rows {
-        let slice_len = (*max_slice_rows).max(1).min(total_rows - offset);
+        let slice_byte_budget = (*max_staging_bytes / 4).clamp(64 * 1024, 4 * 1024 * 1024);
+        let byte_capped_rows = (slice_byte_budget / avg_row_bytes).max(1);
+        let slice_len = (*max_slice_rows)
+            .max(1)
+            .min(byte_capped_rows)
+            .min(total_rows - offset);
         let slice = if offset == 0 && slice_len == total_rows {
             batch.clone()
         } else {
@@ -6219,22 +6386,29 @@ mod tests {
             Field::new("v", DataType::Int64, false),
         ]));
 
-        // 4 input partitions x 2 batches covering all 1000 distinct (k1, k2)
-        // groups so every group receives repeated contributions across batches
-        // and partitions (4 partial states per group at the final aggregate).
-        // Each partition contributes `(i + 1) + (2 * i) = 3 * i + 1` per group,
-        // giving a unique global sum of `4 * (3 * i + 1)`.
+        // 4 input partitions x 2 batches x 1000 rows covering 500 distinct
+        // (k1, k2) groups (~12.2% distinct ratio across 4,096 stratified
+        // sample rows => stays on `StreamingTwoLevel`) so every group receives
+        // repeated contributions across batches and partitions. Each partition
+        // contributes `2 * ((i + 1) + (2 * i)) = 2 * (3 * i + 1)` per group,
+        // giving a unique global sum of `8 * (3 * i + 1)`.
         let mut partitions = Vec::new();
         for _p in 0..4_i64 {
-            let k1_a: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000_i64));
-            let k2_a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1000_i32));
-            let v_a: ArrayRef =
-                Arc::new(Int64Array::from_iter_values((0..1000_i64).map(|i| i + 1)));
+            let k1_a: ArrayRef =
+                Arc::new(Int64Array::from_iter_values((0..1000_i64).map(|r| r % 500)));
+            let k2_a: ArrayRef =
+                Arc::new(Int32Array::from_iter_values((0..1000_i32).map(|r| r % 500)));
+            let v_a: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (0..1000_i64).map(|r| (r % 500) + 1),
+            ));
 
-            let k1_b: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000_i64));
-            let k2_b: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1000_i32));
-            let v_b: ArrayRef =
-                Arc::new(Int64Array::from_iter_values((0..1000_i64).map(|i| i * 2)));
+            let k1_b: ArrayRef =
+                Arc::new(Int64Array::from_iter_values((0..1000_i64).map(|r| r % 500)));
+            let k2_b: ArrayRef =
+                Arc::new(Int32Array::from_iter_values((0..1000_i32).map(|r| r % 500)));
+            let v_b: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (0..1000_i64).map(|r| (r % 500) * 2),
+            ));
 
             partitions.push(vec![
                 RecordBatch::try_new(Arc::clone(&schema), vec![k1_a, k2_a, v_a])?,
@@ -6329,9 +6503,9 @@ mod tests {
         }
         all_pairs.sort_by(|a, b| b.cmp(a));
         all_pairs.truncate(5);
-        let expected: Vec<(i64, i64)> = (995..1000_i64)
+        let expected: Vec<(i64, i64)> = (495..500_i64)
             .rev()
-            .map(|i| (4 * (i * 3 + 1), i))
+            .map(|i| (8 * (i * 3 + 1), i))
             .collect();
         assert_eq!(all_pairs, expected);
         assert_eq!(pool.reserved(), 0);
@@ -6702,9 +6876,9 @@ mod tests {
         let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
         let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
-        // Variable-width Utf8View schemas bypass DirectRadix and stay on the
-        // streaming two-level path while still producing exact fused Top-K results.
-        assert_eq!(mode, None);
+        // High-cardinality Utf8View schemas (>= 20% distinct ratio) enter the
+        // DirectRadix engine with lazy null handling and fused Top-K emission.
+        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
 
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
         for batches in results {
@@ -7878,6 +8052,716 @@ mod tests {
                 let ss = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
                 for i in 0..b.num_rows() {
                     let prev = actual.insert(ks.value(i), ss.value(i));
+                    assert!(prev.is_none());
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_direct_radix_utf8view_non_null_inline_outlined_and_partitioned_join_parity()
+    -> Result<()> {
+        use crate::coalesce_partitions::CoalescePartitionsExec;
+        use crate::joins::{HashJoinExec, PartitionMode};
+        use datafusion_expr::JoinType;
+
+        // Pure non-null Utf8View (exercises lazy `ByteViewBucket::nulls == None`
+        // fast path) with both inline (<= 12 B) and outlined (> 12 B) strings.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8View, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let mut expected: HashMap<String, i64> = HashMap::new();
+        let mut partitions = Vec::new();
+        for p in 0..4usize {
+            let mut urls = Vec::with_capacity(4_000);
+            let mut vals = Vec::with_capacity(4_000);
+            for r in 0..4_000usize {
+                let id = (p * 1_500 + r) % 6_000;
+                let url = if id % 2 == 0 {
+                    format!("k{id}") // inline <= 12 bytes
+                } else {
+                    format!("https://example.org/clickbench/resource/{id:08}")
+                };
+                let val = (id as i64) + 1;
+                *expected.entry(url.clone()).or_insert(0) += val;
+                urls.push(url);
+                vals.push(val);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(urls)),
+                    Arc::new(Int64Array::from(vals)),
+                ],
+            )?;
+            partitions.push(vec![batch]);
+        }
+
+        let num_out = 4usize;
+        let build_agg = || -> Result<Arc<AggregateExec>> {
+            let scan: Arc<dyn ExecutionPlan> =
+                TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+            let partial_gb = PhysicalGroupBy::new_single(vec![(
+                col("url", &schema)?,
+                "url".to_string(),
+            )]);
+            let sum_expr = Arc::new(
+                AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("s")
+                    .build()?,
+            );
+            let partial = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                partial_gb,
+                vec![Arc::clone(&sum_expr)],
+                vec![None],
+                scan,
+                Arc::clone(&schema),
+            )?);
+            let ps = partial.schema();
+            let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                partial,
+                Partitioning::Hash(vec![col("url", &ps)?], num_out),
+            )?);
+            let final_gb = PhysicalGroupBy::new_single(vec![(
+                col("url", &ps)?,
+                "url".to_string(),
+            )]);
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                final_gb,
+                vec![sum_expr],
+                vec![None],
+                repart,
+                Arc::clone(&schema),
+            )?))
+        };
+
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        // 1. Verify DirectRadix activates on pure non-null Utf8View and produces
+        // exact results.
+        let agg = build_agg()?;
+        let (results, mode) = execute_and_observe_mode(&agg, &ctx, num_out).await?;
+        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        let mut actual: HashMap<String, i64> = HashMap::new();
+        for batches in results {
+            for b in batches {
+                let u = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                let s = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+                assert_eq!(u.null_count(), 0);
+                for i in 0..b.num_rows() {
+                    let prev = actual.insert(u.value(i).to_string(), s.value(i));
+                    assert!(prev.is_none());
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Verify exact `Partitioning::Hash([url], 4)` parity with
+        // `RepartitionExec` when feeding a `PartitionMode::Partitioned`
+        // `HashJoinExec` directly on the Utf8View key!
+        let agg_for_join = build_agg()?;
+        let probe_schema =
+            Arc::new(Schema::new(vec![Field::new("rurl", DataType::Utf8View, false)]));
+        let probe_urls: Vec<String> = expected.keys().cloned().collect();
+        let probe_batch = RecordBatch::try_new(
+            Arc::clone(&probe_schema),
+            vec![Arc::new(StringViewArray::from(probe_urls))],
+        )?;
+        let probe_scan: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![probe_batch]],
+            Arc::clone(&probe_schema),
+            None,
+        )?;
+        let probe_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            probe_scan,
+            Partitioning::Hash(vec![col("rurl", &probe_schema)?], num_out),
+        )?);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            Arc::clone(&agg_for_join) as _,
+            probe_repart,
+            vec![(
+                col("url", &agg_for_join.schema())?,
+                col("rurl", &probe_schema)?,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            datafusion_common::NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let coalesced: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(join));
+        let join_batches = collect(coalesced, ctx).await?;
+        let mut joined: HashMap<String, i64> = HashMap::new();
+        for b in join_batches {
+            let u = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            let s = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+            for i in 0..b.num_rows() {
+                joined.insert(u.value(i).to_string(), s.value(i));
+            }
+        }
+        assert_eq!(joined, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_direct_radix_multi_col_int64_utf8view_spill_hash_parity() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("uid", DataType::Int64, false),
+            Field::new("phrase", DataType::Utf8View, true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let mut expected: HashMap<(i64, Option<String>), i64> = HashMap::new();
+        let mut partitions = Vec::new();
+        for p in 0..4usize {
+            let mut uids = Vec::with_capacity(4_000);
+            let mut phrases = Vec::with_capacity(4_000);
+            let mut vals = Vec::with_capacity(4_000);
+            for r in 0..4_000usize {
+                let id = (p * 2_000 + r) % 7_500;
+                let uid = (id / 3) as i64;
+                let phrase = if r % 97 == 0 {
+                    None
+                } else if id % 2 == 0 {
+                    Some(format!("p{id}"))
+                } else {
+                    Some(format!("search-query-phrase-number-{id:08}"))
+                };
+                let val = (id % 17) as i64 + 1;
+                *expected.entry((uid, phrase.clone())).or_insert(0) += val;
+                uids.push(uid);
+                phrases.push(phrase);
+                vals.push(val);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(uids)),
+                    Arc::new(StringViewArray::from_iter(phrases)),
+                    Arc::new(Int64Array::from(vals)),
+                ],
+            )?;
+            partitions.push(vec![batch]);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_gb = PhysicalGroupBy::new_single(vec![
+            (col("uid", &schema)?, "uid".to_string()),
+            (col("phrase", &schema)?, "phrase".to_string()),
+        ]);
+        let sum_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("s")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_gb,
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let ps = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(vec![col("uid", &ps)?, col("phrase", &ps)?], 4),
+        )?);
+        let final_gb = PhysicalGroupBy::new_single(vec![
+            (col("uid", &ps)?, "uid".to_string()),
+            (col("phrase", &ps)?, "phrase".to_string()),
+        ]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_gb,
+            vec![sum_expr],
+            vec![None],
+            repart,
+            Arc::clone(&schema),
+        )?);
+
+        // Tight 512 KiB pool forces DirectRadix Phase 1/2 spilling so both
+        // in-memory and spilled chunks of `(Int64, Utf8View)` must hash into
+        // the exact same hash domain.
+        let pool = Arc::new(FairSpillPool::new(512 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
+        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        let spill_count = final_agg
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
+        assert!(
+            spill_count > 0,
+            "expected DirectRadix (Int64, Utf8View) to spill under 512 KiB pool"
+        );
+
+        let mut actual: HashMap<(i64, Option<String>), i64> = HashMap::new();
+        for batches in results {
+            for b in batches {
+                let uids = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let phrases = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                let sums = b.column(2).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    let phrase = if phrases.is_null(i) {
+                        None
+                    } else {
+                        Some(phrases.value(i).to_string())
+                    };
+                    let prev = actual.insert((uids.value(i), phrase), sums.value(i));
+                    assert!(
+                        prev.is_none(),
+                        "duplicate group key across in-memory and spilled chunks"
+                    );
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_direct_radix_stratified_probe_sorted_prefix_activates_direct_radix()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        // Simulate a sorted table (like ClickBench Q16): each of 8 partitions
+        // has a sorted prefix of 4,096 rows containing only 100 distinct keys
+        // (2.4% distinct on any single partition — single-worker prefix probing
+        // would stay on StreamingTwoLevel!), but each partition covers a
+        // disjoint stripe of user_ids so cross-worker stratified sampling
+        // across 8 workers x 512 rows sees 800 / 4,096 = 19.5% >= 15% and
+        // activates DirectRadix!
+        let mut expected: HashMap<i64, i64> = HashMap::new();
+        let mut partitions = Vec::new();
+        for p in 0..8usize {
+            let mut uids = Vec::with_capacity(4_096);
+            let mut vals = Vec::with_capacity(4_096);
+            let base = (p as i64) * 10_000;
+            for r in 0..4_096usize {
+                // First 512 rows hit all 100 keys in this stripe (~5x each);
+                // remaining rows repeat those same 100 keys so a single
+                // 4,096-row prefix has only 100 / 4,096 = 2.4% distinct keys.
+                let uid = base + (r % 100) as i64;
+                *expected.entry(uid).or_insert(0) += 1;
+                uids.push(uid);
+                vals.push(1);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(uids)),
+                    Arc::new(Int64Array::from(vals)),
+                ],
+            )?;
+            partitions.push(vec![batch]);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_gb = PhysicalGroupBy::new_single(vec![(
+            col("user_id", &schema)?,
+            "user_id".to_string(),
+        )]);
+        let sum_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("c")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_gb,
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let ps = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(vec![col("user_id", &ps)?], 4),
+        )?);
+        let final_gb = PhysicalGroupBy::new_single(vec![(
+            col("user_id", &ps)?,
+            "user_id".to_string(),
+        )]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_gb,
+            vec![sum_expr],
+            vec![None],
+            repart,
+            Arc::clone(&schema),
+        )?);
+
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
+        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+
+        let mut actual: HashMap<i64, i64> = HashMap::new();
+        for batches in results {
+            for b in batches {
+                let uids = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let cs = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    let prev = actual.insert(uids.value(i), cs.value(i));
+                    assert!(prev.is_none());
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_direct_radix_stratified_probe_empty_partitions_and_error_no_deadlock()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        // 1. 8 input partitions where 6 are completely empty and 2 have data:
+        //    must finish promptly without deadlocking waiting for 8 contributors.
+        let mut expected: HashMap<i64, i64> = HashMap::new();
+        let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); 8];
+        for p in [2usize, 6usize] {
+            let mut ks = Vec::with_capacity(2_000);
+            let mut vs = Vec::with_capacity(2_000);
+            for r in 0..2_000usize {
+                let k = (p * 2_000 + r) as i64;
+                *expected.entry(k).or_insert(0) += 1;
+                ks.push(k);
+                vs.push(1);
+            }
+            partitions[p].push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_gb =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+        let sum_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("s")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_gb,
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let ps = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(vec![col("k", &ps)?], 4),
+        )?);
+        let final_gb =
+            PhysicalGroupBy::new_single(vec![(col("k", &ps)?, "k".to_string())]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_gb,
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            repart,
+            Arc::clone(&schema),
+        )?);
+
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let (results, _mode) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_and_observe_mode(&final_agg, &ctx, 4),
+        )
+        .await
+        .expect("timed out — deadlock with empty partitions during stratified probe")?;
+
+        let mut actual: HashMap<i64, i64> = HashMap::new();
+        for batches in results {
+            for b in batches {
+                let ks = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let ss = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    actual.insert(ks.value(i), ss.value(i));
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. 8 input partitions where partition 0 errors mid-probe while
+        //    siblings contribute samples: must propagate error cleanly without
+        //    deadlocking or leaking reservations.
+        #[derive(Debug)]
+        struct FailingProbeExec {
+            schema: SchemaRef,
+            properties: Arc<PlanProperties>,
+        }
+        impl DisplayAs for FailingProbeExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut fmt::Formatter,
+            ) -> fmt::Result {
+                write!(f, "FailingProbeExec")
+            }
+        }
+        impl ExecutionPlan for FailingProbeExec {
+            fn name(&self) -> &str {
+                "FailingProbeExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                let schema = Arc::clone(&self.schema);
+                if partition == 0 {
+                    let s = futures::stream::once(async {
+                        Err(DataFusionError::Execution(
+                            "injected probe stream error".to_string(),
+                        ))
+                    });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                } else {
+                    let ks = Int64Array::from_iter_values(
+                        ((partition * 512) as i64)..(((partition + 1) * 512) as i64),
+                    );
+                    let vs = Int64Array::from(vec![1i64; 512]);
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(ks), Arc::new(vs)],
+                    )?;
+                    let s = futures::stream::once(async move { Ok(batch) });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                }
+            }
+        }
+        let err_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(8),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let err_input: Arc<dyn ExecutionPlan> = Arc::new(FailingProbeExec {
+            schema: Arc::clone(&schema),
+            properties: err_props,
+        });
+        let err_partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]),
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            err_input,
+            Arc::clone(&schema),
+        )?);
+        let eps = err_partial.schema();
+        let err_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            err_partial,
+            Partitioning::Hash(vec![col("k", &eps)?], 4),
+        )?);
+        let err_final = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            PhysicalGroupBy::new_single(vec![(col("k", &eps)?, "k".to_string())]),
+            vec![sum_expr],
+            vec![None],
+            err_repart,
+            Arc::clone(&schema),
+        )?);
+
+        let err_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_and_observe_mode(&err_final, &ctx, 4),
+        )
+        .await
+        .expect("timed out — deadlock on worker error during stratified probe");
+        assert!(err_res.is_err(), "expected worker error to propagate");
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_direct_radix_wide_strings_bounded_slice_spill_under_tight_pool()
+    -> Result<()> {
+        // Wide 16 KiB Utf8View payloads across 2 partitions (512 rows each =
+        // ~16 MiB total payload) under a tight 1 MiB FairSpillPool: byte-capped
+        // slicing must scatter and spill incrementally without OOMing or
+        // leaking reservations.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("wide_url", DataType::Utf8View, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let padding = "x".repeat(16 * 1024);
+        let mut expected: HashMap<String, i64> = HashMap::new();
+        let mut partitions = Vec::new();
+        for p in 0..2usize {
+            let mut urls = Vec::with_capacity(256);
+            let mut vals = Vec::with_capacity(256);
+            for r in 0..256usize {
+                let id = (p * 128 + r) % 300;
+                let url = format!("https://wide.example.org/{id:06}/{padding}");
+                let val = (id as i64) + 1;
+                *expected.entry(url.clone()).or_insert(0) += val;
+                urls.push(url);
+                vals.push(val);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(urls)),
+                    Arc::new(Int64Array::from(vals)),
+                ],
+            )?;
+            partitions.push(vec![batch]);
+        }
+
+        let scan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let partial_gb = PhysicalGroupBy::new_single(vec![(
+            col("wide_url", &schema)?,
+            "wide_url".to_string(),
+        )]);
+        let sum_expr = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("s")
+                .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            partial_gb,
+            vec![Arc::clone(&sum_expr)],
+            vec![None],
+            scan,
+            Arc::clone(&schema),
+        )?);
+        let ps = partial.schema();
+        let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            partial,
+            Partitioning::Hash(vec![col("wide_url", &ps)?], 4),
+        )?);
+        let final_gb = PhysicalGroupBy::new_single(vec![(
+            col("wide_url", &ps)?,
+            "wide_url".to_string(),
+        )]);
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_gb,
+            vec![sum_expr],
+            vec![None],
+            repart,
+            Arc::clone(&schema),
+        )?);
+
+        // Tight 1 MiB pool forces probe overflow + incremental byte-capped
+        // scatter + spilling on wide 16 KiB strings.
+        let pool = Arc::new(FairSpillPool::new(1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
+        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        let spill_count = final_agg
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0);
+        assert!(
+            spill_count > 0,
+            "expected wide-string DirectRadix to spill under 1 MiB pool"
+        );
+
+        let mut actual: HashMap<String, i64> = HashMap::new();
+        for batches in results {
+            for b in batches {
+                let urls = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                let sums = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+                for i in 0..b.num_rows() {
+                    let prev = actual.insert(urls.value(i).to_string(), sums.value(i));
                     assert!(prev.is_none());
                 }
             }

@@ -34,6 +34,16 @@ impl OptimizerRule for EliminateGroupByConstant {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
+                // Only rewrite single grouping sets; never strip expressions
+                // when GROUPING SETS / ROLLUP / CUBE is present.
+                if aggregate
+                    .group_expr
+                    .iter()
+                    .any(|e| matches!(e, Expr::GroupingSet(_)))
+                {
+                    return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                }
+
                 // Collect constant expressions projected directly below the
                 // aggregate so `GROUP BY const_col, real_col` can also be
                 // reduced to `GROUP BY real_col`.
@@ -473,5 +483,70 @@ mod tests {
           Projection: Int64(1) AS k, test.c
             TableScan: test
         ")
+    }
+
+    #[test]
+    fn test_eliminate_string_and_null_literals_preserves_schema() -> Result<()> {
+        use datafusion_common::ScalarValue;
+
+        let scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(scan)
+            .aggregate(
+                vec![
+                    lit(1i64),
+                    lit("foo"),
+                    Expr::Literal(ScalarValue::Null, None),
+                    col("a"),
+                ],
+                vec![count(col("c"))],
+            )?
+            .build()?;
+        let expected_schema = Arc::clone(plan.schema());
+
+        let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+            vec![Arc::new(EliminateGroupByConstant::new())];
+        let optimized = crate::Optimizer::with_rules(rules).optimize(
+            plan.clone(),
+            &optimizer_ctx,
+            |_, _| {},
+        )?;
+        assert_eq!(optimized.schema().as_arrow(), expected_schema.as_arrow());
+        assert_eq!(
+            optimized.schema().iter().collect::<Vec<_>>(),
+            expected_schema.iter().collect::<Vec<_>>()
+        );
+
+        assert_optimized_plan_equal!(plan, @r#"
+        Projection: Int64(1), Utf8("foo"), NULL, test.a, count(test.c)
+          Aggregate: groupBy=[[test.a]], aggr=[[count(test.c)]]
+            TableScan: test
+        "#)
+    }
+
+    #[test]
+    fn test_no_op_grouping_sets_rollup_cube() -> Result<()> {
+        use datafusion_expr::GroupingSet;
+
+        for grouping_set in [
+            GroupingSet::GroupingSets(vec![vec![lit(1i64), col("a")], vec![col("a")]]),
+            GroupingSet::Rollup(vec![lit(1i64), col("a")]),
+            GroupingSet::Cube(vec![lit(1i64), col("a")]),
+        ] {
+            let scan = test_table_scan()?;
+            let plan = LogicalPlanBuilder::from(scan)
+                .aggregate(vec![Expr::GroupingSet(grouping_set)], vec![count(col("c"))])?
+                .build()?;
+            let optimizer_ctx = OptimizerContext::new().with_max_passes(1);
+            let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
+                vec![Arc::new(EliminateGroupByConstant::new())];
+            let optimized = crate::Optimizer::with_rules(rules).optimize(
+                plan.clone(),
+                &optimizer_ctx,
+                |_, _| {},
+            )?;
+            assert_eq!(optimized, plan);
+        }
+        Ok(())
     }
 }

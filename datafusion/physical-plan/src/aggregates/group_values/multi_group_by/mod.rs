@@ -38,7 +38,7 @@ use arrow::datatypes::{
 };
 use datafusion_common::float_semantics::{has_float_leaf, normalize_floats};
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::hash_utils::create_local_hashes;
 use datafusion_common::{Result, internal_err, not_impl_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -746,11 +746,12 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     ) -> Result<()> {
         let n_rows = cols[0].len();
 
-        // 1.1 Calculate the group keys for the group values
+        // 1.1 Calculate the group keys for the group values using process-local
+        // hardware-accelerated hashing (AES-NI for ByteView on x86_64).
         let mut batch_hashes = mem::take(&mut self.hashes_buffer);
         batch_hashes.clear();
         batch_hashes.resize(n_rows, 0);
-        create_hashes(cols, &self.random_state, &mut batch_hashes)?;
+        create_local_hashes(cols, &self.random_state, &mut batch_hashes)?;
 
         let res = self.scalarized_intern_with_hashes(cols, &batch_hashes, groups);
         self.hashes_buffer = batch_hashes;
@@ -860,7 +861,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         let mut batch_hashes = mem::take(&mut self.hashes_buffer);
         batch_hashes.clear();
         batch_hashes.resize(n_rows, 0);
-        create_hashes(cols, &self.random_state, &mut batch_hashes)?;
+        create_local_hashes(cols, &self.random_state, &mut batch_hashes)?;
 
         let res = self.vectorized_intern_with_hashes(cols, &batch_hashes, groups);
         self.hashes_buffer = batch_hashes;
@@ -1543,7 +1544,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         let batch_hashes = &mut self.hashes_buffer;
         batch_hashes.clear();
         batch_hashes.resize(n_rows, 0);
-        create_hashes(cols, &self.random_state, batch_hashes)?;
+        create_local_hashes(cols, &self.random_state, batch_hashes)?;
 
         let mut skipped_any = false;
         for (row, &target_hash) in batch_hashes.iter().enumerate() {

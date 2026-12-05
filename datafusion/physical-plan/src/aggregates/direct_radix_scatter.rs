@@ -265,11 +265,15 @@ fn scatter_boolean(
 /// copies. Outlined strings (`len > 12`) are copied sequentially into a
 /// compact bucket-owned `Vec<u8>` so flushed buckets own 100% garbage-collected
 /// buffers with exact 1.0× memory accounting and zero shared-buffer retention.
+///
+/// `nulls` is created lazily only if a null value is ever scattered into this
+/// bucket, allowing pure non-null string/binary view columns to scatter with
+/// zero validity-bitmap writes.
 struct ByteViewBucket {
     views: Vec<u128>,
     data: Vec<u8>,
     completed_buffers: Vec<Buffer>,
-    nulls: NullBufferBuilder,
+    nulls: Option<NullBufferBuilder>,
 }
 
 impl ByteViewBucket {
@@ -278,7 +282,7 @@ impl ByteViewBucket {
             views: Vec::new(),
             data: Vec::new(),
             completed_buffers: Vec::new(),
-            nulls: NullBufferBuilder::new(0),
+            nulls: None,
         }
     }
 
@@ -326,7 +330,7 @@ impl ByteViewBucket {
         }
         let buffers = std::mem::take(&mut self.completed_buffers);
         let views = ScalarBuffer::from(std::mem::take(&mut self.views));
-        let nulls = self.nulls.finish();
+        let nulls = self.nulls.take().and_then(|mut nb| nb.finish());
         // SAFETY: Every view and outlined byte slice was copied verbatim from a
         // validated `GenericByteViewArray<T>` with valid UTF-8 (for Utf8View),
         // valid prefix, and in-bounds `(buffer_index, offset, length)`.
@@ -353,7 +357,11 @@ impl ByteViewBucket {
                     .saturating_mul(size_of::<Buffer>()),
             )
             .saturating_add(completed_data)
-            .saturating_add(self.nulls.allocated_size())
+            .saturating_add(
+                self.nulls
+                    .as_ref()
+                    .map_or(0, NullBufferBuilder::allocated_size),
+            )
     }
 }
 
@@ -375,7 +383,32 @@ fn scatter_byte_view<T: ByteViewType>(
         })?;
     let views = array.views();
     let data_buffers = array.data_buffers();
-    if let Some(nulls) = array.nulls() {
+    if array.null_count() == 0 {
+        if buckets.iter().all(|b| b.nulls.is_none()) {
+            // Non-null fast path: skip `NullBufferBuilder` completely.
+            for (row, &b) in bucket_ids.iter().enumerate() {
+                if b == SKIP_BUCKET {
+                    continue;
+                }
+                let idx = b as usize;
+                let added = buckets[idx].push_view(views[row], data_buffers)?;
+                bucket_bytes[idx] += added;
+            }
+        } else {
+            for (row, &b) in bucket_ids.iter().enumerate() {
+                if b == SKIP_BUCKET {
+                    continue;
+                }
+                let idx = b as usize;
+                let dst = &mut buckets[idx];
+                let added = dst.push_view(views[row], data_buffers)?;
+                if let Some(nb) = &mut dst.nulls {
+                    nb.append_non_null();
+                }
+                bucket_bytes[idx] += added;
+            }
+        }
+    } else if let Some(nulls) = array.nulls() {
         for (row, &b) in bucket_ids.iter().enumerate() {
             if b == SKIP_BUCKET {
                 continue;
@@ -384,24 +417,23 @@ fn scatter_byte_view<T: ByteViewType>(
             let dst = &mut buckets[idx];
             if nulls.is_valid(row) {
                 let added = dst.push_view(views[row], data_buffers)?;
-                dst.nulls.append_non_null();
+                if let Some(nb) = &mut dst.nulls {
+                    nb.append_non_null();
+                }
                 bucket_bytes[idx] += added;
             } else {
+                if let Some(nb) = &mut dst.nulls {
+                    nb.append_null();
+                } else {
+                    let prior_len = dst.views.len();
+                    let mut nb = NullBufferBuilder::new(prior_len + 1);
+                    nb.append_n_non_nulls(prior_len);
+                    nb.append_null();
+                    dst.nulls = Some(nb);
+                }
                 dst.views.push(0);
-                dst.nulls.append_null();
                 bucket_bytes[idx] += size_of::<u128>();
             }
-        }
-    } else {
-        for (row, &b) in bucket_ids.iter().enumerate() {
-            if b == SKIP_BUCKET {
-                continue;
-            }
-            let idx = b as usize;
-            let dst = &mut buckets[idx];
-            let added = dst.push_view(views[row], data_buffers)?;
-            dst.nulls.append_non_null();
-            bucket_bytes[idx] += added;
         }
     }
     Ok(())
