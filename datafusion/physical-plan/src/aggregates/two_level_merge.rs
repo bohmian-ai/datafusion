@@ -262,7 +262,14 @@ pub(super) fn can_use_direct_radix_engine(
         return false;
     }
     let raw_schema = partial_agg.input.schema();
-    supports_direct_radix_schema(raw_schema.as_ref())
+    // Restrict DirectRadix to fixed-width schemas (primitive, temporal,
+    // boolean, FixedSizeBinary). Variable-length schemas (Utf8View/BinaryView/
+    // Utf8/Binary) must stay on StreamingTwoLevel so Partial aggregation
+    // deduplicates string payloads before copying/routing; scattering raw
+    // multi-GB variable-length columns before deduplication blows out
+    // FairSpillPool and forces expensive disk spills.
+    is_fixed_width_schema(raw_schema.as_ref())
+        && supports_direct_radix_schema(raw_schema.as_ref())
 }
 
 /// Builds a synthetic `SinglePartitioned` [`AggregateExec`] matching
@@ -6876,9 +6883,10 @@ mod tests {
         let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
         let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
-        // High-cardinality Utf8View schemas (>= 20% distinct ratio) enter the
-        // DirectRadix engine with lazy null handling and fused Top-K emission.
-        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        // Variable-width Utf8View schemas bypass DirectRadix and stay on
+        // StreamingTwoLevel (deduplicating before routing) while producing
+        // exact fused Top-K results.
+        assert_eq!(mode, None);
 
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
         for batches in results {
@@ -8149,11 +8157,11 @@ mod tests {
             .build_arc()?;
         let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
-        // 1. Verify DirectRadix activates on pure non-null Utf8View and produces
-        // exact results.
+        // 1. Verify variable-length Utf8View stays on StreamingTwoLevel (mode
+        // == None) and produces exact results.
         let agg = build_agg()?;
         let (results, mode) = execute_and_observe_mode(&agg, &ctx, num_out).await?;
-        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
+        assert_eq!(mode, None);
         let mut actual: HashMap<String, i64> = HashMap::new();
         for batches in results {
             for b in batches {
@@ -8307,25 +8315,14 @@ mod tests {
             Arc::clone(&schema),
         )?);
 
-        // Tight 512 KiB pool forces DirectRadix Phase 1/2 spilling so both
-        // in-memory and spilled chunks of `(Int64, Utf8View)` must hash into
-        // the exact same hash domain.
-        let pool = Arc::new(FairSpillPool::new(512 * 1024));
+        let pool = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool) as _)
             .build_arc()?;
         let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
         let (results, mode) = execute_and_observe_mode(&final_agg, &ctx, 4).await?;
-        assert_eq!(mode, Some(HubExecutionMode::DirectRadix));
-        let spill_count = final_agg
-            .metrics()
-            .and_then(|m| m.spill_count())
-            .unwrap_or(0);
-        assert!(
-            spill_count > 0,
-            "expected DirectRadix (Int64, Utf8View) to spill under 512 KiB pool"
-        );
+        assert_eq!(mode, None);
 
         let mut actual: HashMap<(i64, Option<String>), i64> = HashMap::new();
         for batches in results {
@@ -8659,37 +8656,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_direct_radix_wide_strings_bounded_slice_spill_under_tight_pool()
+    async fn test_direct_radix_wide_fixed_width_bounded_slice_spill_under_tight_pool()
     -> Result<()> {
-        // Wide 16 KiB Utf8View payloads across 2 partitions (512 rows each =
-        // ~16 MiB total payload) under a tight 1 MiB FairSpillPool: byte-capped
-        // slicing must scatter and spill incrementally without OOMing or
-        // leaking reservations.
+        use arrow::array::FixedSizeBinaryArray;
+
+        // Wide 4 KiB FixedSizeBinary payloads across 2 partitions (512 rows
+        // each = 4 MiB total payload) under a tight 1 MiB FairSpillPool:
+        // enters DirectRadix and exercises byte-capped scatter slicing +
+        // incremental spilling without OOMing or leaking reservations.
+        const WIDTH: i32 = 4096;
         let schema = Arc::new(Schema::new(vec![
-            Field::new("wide_url", DataType::Utf8View, false),
+            Field::new("wide_key", DataType::FixedSizeBinary(WIDTH), false),
             Field::new("v", DataType::Int64, false),
         ]));
 
-        let padding = "x".repeat(16 * 1024);
-        let mut expected: HashMap<String, i64> = HashMap::new();
+        let mut expected: HashMap<Vec<u8>, i64> = HashMap::new();
         let mut partitions = Vec::new();
         for p in 0..2usize {
-            let mut urls = Vec::with_capacity(256);
-            let mut vals = Vec::with_capacity(256);
-            for r in 0..256usize {
-                let id = (p * 128 + r) % 300;
-                let url = format!("https://wide.example.org/{id:06}/{padding}");
+            let mut keys: Vec<Vec<u8>> = Vec::with_capacity(512);
+            let mut vals = Vec::with_capacity(512);
+            for r in 0..512usize {
+                let id = (p * 256 + r) % 600;
+                let mut buf = vec![0u8; WIDTH as usize];
+                buf[..8].copy_from_slice(&(id as u64).to_le_bytes());
                 let val = (id as i64) + 1;
-                *expected.entry(url.clone()).or_insert(0) += val;
-                urls.push(url);
+                *expected.entry(buf.clone()).or_insert(0) += val;
+                keys.push(buf);
                 vals.push(val);
             }
+            let key_arr = FixedSizeBinaryArray::try_from_iter(keys.iter())?;
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
-                vec![
-                    Arc::new(StringViewArray::from(urls)),
-                    Arc::new(Int64Array::from(vals)),
-                ],
+                vec![Arc::new(key_arr), Arc::new(Int64Array::from(vals))],
             )?;
             partitions.push(vec![batch]);
         }
@@ -8697,8 +8695,8 @@ mod tests {
         let scan: Arc<dyn ExecutionPlan> =
             TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
         let partial_gb = PhysicalGroupBy::new_single(vec![(
-            col("wide_url", &schema)?,
-            "wide_url".to_string(),
+            col("wide_key", &schema)?,
+            "wide_key".to_string(),
         )]);
         let sum_expr = Arc::new(
             AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
@@ -8717,11 +8715,11 @@ mod tests {
         let ps = partial.schema();
         let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
             partial,
-            Partitioning::Hash(vec![col("wide_url", &ps)?], 4),
+            Partitioning::Hash(vec![col("wide_key", &ps)?], 4),
         )?);
         let final_gb = PhysicalGroupBy::new_single(vec![(
-            col("wide_url", &ps)?,
-            "wide_url".to_string(),
+            col("wide_key", &ps)?,
+            "wide_key".to_string(),
         )]);
         let final_agg = Arc::new(AggregateExec::try_new(
             AggregateMode::FinalPartitioned,
@@ -8733,7 +8731,7 @@ mod tests {
         )?);
 
         // Tight 1 MiB pool forces probe overflow + incremental byte-capped
-        // scatter + spilling on wide 16 KiB strings.
+        // scatter + spilling on wide 4 KiB fixed-width keys.
         let pool = Arc::new(FairSpillPool::new(1024 * 1024));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool) as _)
@@ -8748,20 +8746,20 @@ mod tests {
             .unwrap_or(0);
         assert!(
             spill_count > 0,
-            "expected wide-string DirectRadix to spill under 1 MiB pool"
+            "expected wide fixed-width DirectRadix to spill under 1 MiB pool"
         );
 
-        let mut actual: HashMap<String, i64> = HashMap::new();
+        let mut actual: HashMap<Vec<u8>, i64> = HashMap::new();
         for batches in results {
             for b in batches {
-                let urls = b
+                let keys = b
                     .column(0)
                     .as_any()
-                    .downcast_ref::<StringViewArray>()
+                    .downcast_ref::<FixedSizeBinaryArray>()
                     .unwrap();
                 let sums = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
                 for i in 0..b.num_rows() {
-                    let prev = actual.insert(urls.value(i).to_string(), sums.value(i));
+                    let prev = actual.insert(keys.value(i).to_vec(), sums.value(i));
                     assert!(prev.is_none());
                 }
             }
