@@ -352,18 +352,24 @@ enum SuffixMode {
     EndOfString,
 }
 
-/// Fast direct extractor for anchored single-capture patterns of the form:
+/// Fast direct extractor for anchored single-capture `regexp_replace` patterns.
+///
+/// Supports patterns of the form:
 /// - `^<ascii-prefix>([^<d>]+)<d>.*$`
-/// - `^<ascii-prefix>([^<delims>]+)(?:[<delims>].*)?$` / `(?:<d>.*)?$`
+/// - `^<ascii-prefix>([^<delims>]+)(?:[<delims>].*)?$` or `(?:<d>.*)?$`
 /// - `^<ascii-prefix>([^<delims>]+)$`
 ///
-/// Matches replacement `${1}` and `limit == 1` (such as ClickBench Q28's URL
-/// domain extractor).
+/// where `<ascii-prefix>` consists of required and/or non-overlapping optional
+/// ASCII literals, `<delims>` is a set of 1 to 3 plain ASCII delimiter bytes,
+/// the replacement substitutes capture group 1 (`\1`, `\\1`, or `${1}`), and
+/// no regex flags are set (matching `regexp_replace` with `limit == 1`, such as
+/// ClickBench Q28's URL domain extractor `^https?://(?:www\.)?([^/]+)/.*$`).
 ///
-/// Replaces NFA/DFA execution with literal prefix matching + SIMD `memchr`
+/// Replaces NFA/DFA execution with literal prefix matching and SIMD `memchr`
 /// while preserving 100% exact Rust `regex` semantics, including greedy
 /// backtracking of a trailing optional prefix and newline rejection in `.*$`.
-struct PrefixDelimExtractor {
+#[derive(Clone, Debug)]
+pub struct PrefixDelimExtractor {
     prefix_bytes: Vec<u8>,
     atoms: Vec<FlatPrefixAtom>,
     delims: DelimSet,
@@ -378,7 +384,29 @@ struct PrefixDelimExtractor {
 }
 
 impl PrefixDelimExtractor {
-    /// Attempts to compile `(pattern, replacement)` into a
+    /// Attempts to compile a `regexp_replace(s, pattern, replacement[, flags])`
+    /// specification into a [`PrefixDelimExtractor`].
+    ///
+    /// Accepts POSIX-style (`\1`, `\\1`) as well as Rust-style (`${1}`) single
+    /// capture-group replacements, matching [`RegexpReplaceFunc`] semantics.
+    ///
+    /// Returns `None` if `flags` is non-empty (e.g. `"g"`, `"i"`, `"m"`, `"s"`),
+    /// if `replacement` does not expand to capture group 1, or if `pattern`
+    /// contains any construct outside the verified exact-equivalence subset.
+    pub fn try_compile(
+        pattern: &str,
+        replacement: &str,
+        flags: Option<&str>,
+    ) -> Option<Self> {
+        if flags.is_some_and(|f| !f.is_empty()) {
+            return None;
+        }
+        let normalized_replacement = regex_replace_posix_groups(replacement);
+        Self::try_new(pattern, &normalized_replacement)
+    }
+
+    /// Attempts to compile `(pattern, replacement)` (with `replacement` already
+    /// normalized via [`regex_replace_posix_groups`]) into a
     /// [`PrefixDelimExtractor`]; returns `None` if the pattern contains any
     /// construct outside the verified exact-equivalence subset.
     fn try_new(pattern: &str, replacement: &str) -> Option<Self> {
@@ -526,11 +554,16 @@ impl PrefixDelimExtractor {
             || (bv.prefix & self.first_prefix_mask) != self.first_prefix_expected
     }
 
-    /// Returns `Some((cap_start, cap_end))` for capture group 1 when the full
-    /// anchored pattern matches `bytes`, or `None` when the input does not match
-    /// (and should be returned unchanged).
+    /// Returns `Some((cap_start, cap_end))` byte offsets for capture group 1
+    /// when the full anchored pattern matches `bytes`, or `None` when `bytes`
+    /// does not match (meaning `regexp_replace` leaves the input unchanged).
+    ///
+    /// Because every prefix atom and delimiter byte is ASCII (`< 0x80`),
+    /// `cap_start` and `cap_end` are guaranteed to lie on valid UTF-8 character
+    /// boundaries with `0 <= cap_start <= cap_end <= bytes.len()` whenever
+    /// `bytes` is valid UTF-8.
     #[inline]
-    fn extract_range(&self, bytes: &[u8]) -> Option<(usize, usize)> {
+    pub fn extract_range(&self, bytes: &[u8]) -> Option<(usize, usize)> {
         let mut pos = 0usize;
         let mut last_opt_start: Option<usize> = None;
 
@@ -580,13 +613,16 @@ impl PrefixDelimExtractor {
         }
     }
 
-    /// Extracts capture group 1 as a sub-slice of `val`, or returns `val`
+    /// Extracts capture group 1 as a sub-slice of `s`, or returns `s`
     /// unchanged when the full anchored pattern does not match.
+    ///
+    /// This matches exact `regexp_replace(s, pattern, replacement)` semantics
+    /// with zero allocations.
     #[inline]
-    fn extract<'a>(&self, val: &'a str) -> &'a str {
-        match self.extract_range(val.as_bytes()) {
-            Some((start, end)) => &val[start..end],
-            None => val,
+    pub fn extract_str<'a>(&self, s: &'a str) -> &'a str {
+        match self.extract_range(s.as_bytes()) {
+            Some((start, end)) => &s[start..end],
+            None => s,
         }
     }
 }
@@ -879,7 +915,7 @@ impl OptimizedRegex {
         replacement: &str,
     ) -> &'a str {
         if let Some(extractor) = self.prefix_delim.as_ref() {
-            return extractor.extract(val);
+            return extractor.extract_str(val);
         }
 
         if let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() {
@@ -2452,7 +2488,7 @@ mod tests {
             let re = Regex::new(pattern).unwrap();
 
             for &input in &corpus {
-                let actual = extractor.extract(input);
+                let actual = extractor.extract_str(input);
                 let expected = re.replacen(input, 1, "${1}");
                 assert_eq!(
                     actual, expected.as_ref(),
@@ -2563,7 +2599,7 @@ mod tests {
             for &val in &corpus {
                 let expected = re.replacen(val, 1, "${1}");
                 assert_eq!(
-                    extractor.extract(val),
+                    extractor.extract_str(val),
                     expected.as_ref(),
                     "escaped suffix mismatch for pattern={pattern:?} input={val:?}"
                 );
@@ -2979,5 +3015,98 @@ mod tests {
         let decoded_dict = arrow::compute::cast(&out_dict, &DataType::Utf8View).unwrap();
         assert_eq!(decoded_dict.as_string_view(), out_shared.as_string_view());
         assert_eq!(out_shared.as_string_view(), out_unshared.as_string_view());
+    }
+
+    #[test]
+    fn test_prefix_delim_extractor_try_compile_q28_parity() {
+        let pattern = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let replacement = r"\1";
+
+        let extractor = PrefixDelimExtractor::try_compile(pattern, replacement, None)
+            .expect("Q28 pattern with \\1 and no flags must compile");
+        assert!(
+            PrefixDelimExtractor::try_compile(pattern, replacement, Some("")).is_some(),
+            "empty flags must compile identically to None"
+        );
+        assert!(
+            PrefixDelimExtractor::try_compile(pattern, r"\\1", None).is_some(),
+            "SQL-escaped \\\\1 must compile"
+        );
+        assert!(
+            PrefixDelimExtractor::try_compile(pattern, "${1}", None).is_some(),
+            "Rust-style ${{1}} must compile"
+        );
+
+        // Non-empty flags and non-group-1 replacements must be rejected.
+        for bad_flags in ["g", "i", "m", "s", "gi"] {
+            assert!(
+                PrefixDelimExtractor::try_compile(pattern, replacement, Some(bad_flags))
+                    .is_none(),
+                "non-empty flags {bad_flags:?} must return None"
+            );
+        }
+        for bad_rep in [r"\2", "$1", "prefix\\1", ""] {
+            assert!(
+                PrefixDelimExtractor::try_compile(pattern, bad_rep, None).is_none(),
+                "unsupported replacement {bad_rep:?} must return None"
+            );
+        }
+
+        let cases = [
+            // http:// vs https:// vs www. variants
+            ("http://example.com/", "example.com"),
+            ("http://example.com/a/b/c", "example.com"),
+            ("https://example.com/path?x=1", "example.com"),
+            ("http://www.example.com/index.html", "example.com"),
+            ("https://www.example.com/a/b?c=d#e", "example.com"),
+            ("https://www.sub.domain.org/foo", "sub.domain.org"),
+            ("https://www./path", "www."),
+            ("http://www./", "www."),
+            // UTF-8 domains and paths
+            ("https://www.café.example.jp/パス/🚀", "café.example.jp"),
+            ("http://münchen.de/über", "münchen.de"),
+            ("https://bücher.example/straße", "bücher.example"),
+            ("http://www.日本語.jp/", "日本語.jp"),
+            // Empty string
+            ("", ""),
+            // Non-matching URLs (returned unchanged)
+            ("not-a-url", "not-a-url"),
+            ("ftp://www.example.com/file", "ftp://www.example.com/file"),
+            ("https://www.example.com", "https://www.example.com"),
+            ("http://example.com", "http://example.com"),
+            ("http:///empty-host", "http:///empty-host"),
+            (
+                "https://www.example.com/line1\nline2",
+                "https://www.example.com/line1\nline2",
+            ),
+            ("HTTP://example.com/upper", "HTTP://example.com/upper"),
+        ];
+
+        let inputs: Vec<&str> = cases.iter().map(|(s, _)| *s).collect();
+        let expected_arr = regexp_replace::<i32, _>(
+            &StringArray::from(inputs.clone()),
+            &StringArray::from(vec![pattern; inputs.len()]),
+            &StringArray::from(vec![replacement; inputs.len()]),
+            None,
+        )
+        .unwrap();
+        let expected_strings = expected_arr.as_string::<i32>();
+
+        for (idx, (input, expected)) in cases.iter().enumerate() {
+            let actual = extractor.extract_str(input);
+            assert_eq!(
+                actual, *expected,
+                "extract_str mismatch for input={input:?}"
+            );
+            assert_eq!(
+                actual,
+                expected_strings.value(idx),
+                "regexp_replace parity mismatch for input={input:?}"
+            );
+            match extractor.extract_range(input.as_bytes()) {
+                Some((start, end)) => assert_eq!(&input[start..end], actual),
+                None => assert_eq!(actual, *input),
+            }
+        }
     }
 }
