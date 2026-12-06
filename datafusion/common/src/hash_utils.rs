@@ -97,8 +97,9 @@ static HAS_AES_NI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 });
 
 /// Hardware-accelerated 64-bit byte-slice hasher using AES-NI (`_mm_aesenc_si128`)
-/// with 4-lane 64-byte unrolling, a sound zero-padded stack buffer for `< 16B`
-/// tails, and GxHash-style 4-round AES finalization.
+/// with 4-lane 64-byte unrolling, overlapping tail loads (single 16-byte load for
+/// `len >= 16` tails and branchy overlapping scalar loads for `1..16` byte inputs,
+/// avoiding stack-buffer `memcpy`), and GxHash-style 4-round AES finalization.
 ///
 /// # Safety
 /// Caller must ensure `aes` and `sse2` CPU features are available.
@@ -135,49 +136,74 @@ unsafe fn hash_bytes_aesni(bytes: &[u8], seed: u64) -> u64 {
     let mut ptr = bytes.as_ptr();
     let mut remaining = len;
 
-    if remaining >= 64 {
-        let mut s0 = state;
-        let mut s1 = _mm_aesenc_si128(state, k1);
-        let mut s2 = _mm_aesenc_si128(s1, k2);
-        let mut s3 = _mm_aesenc_si128(s2, k1);
-        while remaining >= 64 {
-            // SAFETY: `remaining >= 64`, so all four 16-byte unaligned loads are in-bounds.
-            let (v0, v1, v2, v3) = unsafe {
-                (
-                    load_u128(ptr),
-                    load_u128(ptr.add(16)),
-                    load_u128(ptr.add(32)),
-                    load_u128(ptr.add(48)),
-                )
-            };
-            s0 = _mm_aesenc_si128(s0, v0);
-            s1 = _mm_aesenc_si128(s1, v1);
-            s2 = _mm_aesenc_si128(s2, v2);
-            s3 = _mm_aesenc_si128(s3, v3);
-            // SAFETY: `remaining >= 64`, so advancing by 64 stays within `bytes`.
-            ptr = unsafe { ptr.add(64) };
-            remaining -= 64;
+    if len >= 16 {
+        if remaining >= 64 {
+            let mut s0 = state;
+            let mut s1 = _mm_aesenc_si128(state, k1);
+            let mut s2 = _mm_aesenc_si128(s1, k2);
+            let mut s3 = _mm_aesenc_si128(s2, k1);
+            while remaining >= 64 {
+                // SAFETY: `remaining >= 64`, so all four 16-byte unaligned loads are in-bounds.
+                let (v0, v1, v2, v3) = unsafe {
+                    (
+                        load_u128(ptr),
+                        load_u128(ptr.add(16)),
+                        load_u128(ptr.add(32)),
+                        load_u128(ptr.add(48)),
+                    )
+                };
+                s0 = _mm_aesenc_si128(s0, v0);
+                s1 = _mm_aesenc_si128(s1, v1);
+                s2 = _mm_aesenc_si128(s2, v2);
+                s3 = _mm_aesenc_si128(s3, v3);
+                // SAFETY: `remaining >= 64`, so advancing by 64 stays within `bytes`.
+                ptr = unsafe { ptr.add(64) };
+                remaining -= 64;
+            }
+            state = _mm_aesenc_si128(_mm_aesenc_si128(s0, s1), _mm_aesenc_si128(s2, s3));
         }
-        state = _mm_aesenc_si128(_mm_aesenc_si128(s0, s1), _mm_aesenc_si128(s2, s3));
-    }
 
-    while remaining >= 16 {
-        // SAFETY: `remaining >= 16`, so the 16-byte unaligned load is in-bounds.
-        let v = unsafe { load_u128(ptr) };
-        state = _mm_aesenc_si128(state, v);
-        // SAFETY: `remaining >= 16`, so advancing by 16 stays within `bytes`.
-        ptr = unsafe { ptr.add(16) };
-        remaining -= 16;
-    }
-
-    if remaining > 0 {
-        let mut tail = [0u8; 16];
-        // SAFETY: `remaining < 16` and `ptr` points to `remaining` readable bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), remaining);
+        while remaining >= 16 {
+            // SAFETY: `remaining >= 16`, so the 16-byte unaligned load is in-bounds.
+            let v = unsafe { load_u128(ptr) };
+            state = _mm_aesenc_si128(state, v);
+            // SAFETY: `remaining >= 16`, so advancing by 16 stays within `bytes`.
+            ptr = unsafe { ptr.add(16) };
+            remaining -= 16;
         }
-        // SAFETY: `[u8; 16]` and `__m128i` are both 16-byte POD values.
-        let v = unsafe { std::mem::transmute::<[u8; 16], __m128i>(tail) };
+
+        if remaining > 0 {
+            // SAFETY: `len >= 16`, so `bytes.as_ptr().add(len - 16)` points to
+            // 16 readable bytes within `bytes`.
+            let v = unsafe { load_u128(bytes.as_ptr().add(len - 16)) };
+            state = _mm_aesenc_si128(state, v);
+        }
+    } else if len > 0 {
+        // 1 <= len < 16: branchy overlapping scalar loads without stack copy or memcpy.
+        let (lo, hi): (u64, u64) = if len >= 8 {
+            // SAFETY: `8 <= len < 16`, so both `[0..8]` and `[len - 8..len]` are in-bounds.
+            unsafe {
+                let lo = std::ptr::read_unaligned(ptr.cast::<u64>());
+                let hi = std::ptr::read_unaligned(ptr.add(len - 8).cast::<u64>());
+                (lo, hi)
+            }
+        } else if len >= 4 {
+            // SAFETY: `4 <= len < 8`, so both `[0..4]` and `[len - 4..len]` are in-bounds.
+            unsafe {
+                let lo = std::ptr::read_unaligned(ptr.cast::<u32>()) as u64;
+                let hi = std::ptr::read_unaligned(ptr.add(len - 4).cast::<u32>()) as u64;
+                (lo, hi)
+            }
+        } else {
+            // SAFETY: `1 <= len <= 3`, so offsets `0`, `len >> 1`, and `len - 1` are `< len`.
+            unsafe {
+                let b0 = *ptr as u64;
+                let b1 = *ptr.add(len >> 1) as u64;
+                let b2 = *ptr.add(len - 1) as u64;
+                (b0 | (b1 << 8) | (b2 << 16), 0)
+            }
+        };
+        let v = _mm_set_epi64x(hi as i64, lo as i64);
         state = _mm_aesenc_si128(state, v);
     }
 
@@ -3676,5 +3702,92 @@ mod tests {
         let slices: &[&[u8]] = &[b"a", b"b"];
         let mut out = [0u64; 1];
         hash_bytes_batch_local(slices, &rs, &mut out);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn test_hash_bytes_fast_all_lengths_tails_and_sensitivity() {
+        let seed = RandomState::with_seed(7).hash_one(0u64);
+        let other_seed = RandomState::with_seed(13).hash_one(0u64);
+
+        let mut repeated_a_hashes = std::collections::HashSet::with_capacity(65);
+        let mut repeated_zero_hashes = std::collections::HashSet::with_capacity(65);
+
+        // Backing buffer large enough for unaligned sub-slices up to length 64 at offsets 0..16.
+        let backing: Vec<u8> = (0..128usize)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(11)) as u8)
+            .collect();
+
+        for len in 0..=64usize {
+            let mut buf: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(53).wrapping_add(1)) as u8)
+                .collect();
+            let h = hash_bytes_fast(&buf, seed);
+
+            // Determinism across repeated calls.
+            assert_eq!(
+                h,
+                hash_bytes_fast(&buf, seed),
+                "non-deterministic for len {len}"
+            );
+
+            // Distinct seed produces a distinct hash.
+            assert_ne!(
+                h,
+                hash_bytes_fast(&buf, other_seed),
+                "seed did not affect hash for len {len}"
+            );
+
+            // Trailing zero byte produces a distinct hash.
+            let mut with_nul = buf.clone();
+            with_nul.push(0);
+            assert_ne!(
+                h,
+                hash_bytes_fast(&with_nul, seed),
+                "trailing NUL collided for len {len}"
+            );
+
+            // Unaligned sub-slices at offsets 1..16 match aligned copies.
+            for offset in 1..16usize {
+                let slice = &backing[offset..offset + len];
+                let aligned = slice.to_vec();
+                assert_eq!(
+                    hash_bytes_fast(slice, seed),
+                    hash_bytes_fast(&aligned, seed),
+                    "unaligned mismatch for len {len}, offset {offset}"
+                );
+            }
+
+            // Every byte position in `0..len` must affect the hash (no skipped tail bytes).
+            for pos in 0..len {
+                buf[pos] ^= 0x01;
+                let flipped = hash_bytes_fast(&buf, seed);
+                buf[pos] ^= 0x01;
+                assert_ne!(
+                    h, flipped,
+                    "byte at pos {pos} did not affect hash for len {len}"
+                );
+            }
+
+            // Repeated-byte inputs of every length 0..=64 must remain distinct
+            // (verifies length mixing even when overlapping tail loads read identical bytes).
+            let rep_a = vec![b'a'; len];
+            assert!(
+                repeated_a_hashes.insert(hash_bytes_fast(&rep_a, seed)),
+                "repeated 'a' hash collision at len {len}"
+            );
+            let rep_zero = vec![0u8; len];
+            assert!(
+                repeated_zero_hashes.insert(hash_bytes_fast(&rep_zero, seed)),
+                "repeated NUL hash collision at len {len}"
+            );
+        }
+
+        // Explicit spot checks for short and overlapping-tail length pairs.
+        assert_ne!(hash_bytes_fast(b"a", seed), hash_bytes_fast(b"a\0", seed));
+        assert_ne!(
+            hash_bytes_fast(b"1234567890123456a", seed),
+            hash_bytes_fast(b"1234567890123456a\0", seed)
+        );
     }
 }
