@@ -6,7 +6,7 @@
 //! into `SUM(col) + const * COUNT(col)` and `SUM(col) - const * COUNT(col)`,
 //! deduplicating `SUM(col)` and `COUNT(col)` across aggregate expressions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -55,10 +55,78 @@ impl SafeOffset {
 }
 
 struct FoldableSum {
+    sum_udaf: Arc<AggregateUDF>,
+    count_udaf: Arc<AggregateUDF>,
     col: Column,
     op: Operator,
     offset: SafeOffset,
     filter: Option<Box<Expr>>,
+    /// True when matched from an explicit `col +/- lit` binary expression
+    /// (as opposed to a bare widened `SUM(CAST(col AS Int64/UInt64))` that is
+    /// only canonicalized to share accumulators when another sum is folded).
+    is_binary_offset: bool,
+}
+
+/// Verifies that `agg_fn.func` is the built-in additive `SUM` aggregate by
+/// delegating a probe to [`AggregateUDF::simplify_expr_op_literal`] and
+/// extracting the built-in `COUNT` UDAF returned by `SUM` itself.
+///
+/// This avoids trusting `FunctionRegistry::udaf("sum" | "count")`, which
+/// callers can override or alias to unrelated aggregates (e.g. aliasing `MAX`
+/// as `count`).
+fn resolve_verified_count_udaf(
+    agg_fn: &AggregateFunction,
+    col: &Column,
+) -> Option<Arc<AggregateUDF>> {
+    if agg_fn.func.name() != "sum" {
+        return None;
+    }
+    let probe = agg_fn
+        .func
+        .simplify_expr_op_literal(
+            agg_fn,
+            &Expr::Column(col.clone()),
+            Operator::Plus,
+            &lit(1i64),
+            true,
+        )
+        .ok()??;
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Plus,
+        right,
+    }) = probe
+    else {
+        return None;
+    };
+    let Expr::AggregateFunction(sum_out) = left.as_ref() else {
+        return None;
+    };
+    if sum_out.func != agg_fn.func {
+        return None;
+    }
+    let Expr::BinaryExpr(BinaryExpr {
+        left: mul_left,
+        op: Operator::Multiply,
+        right: mul_right,
+    }) = right.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(
+        mul_left.as_ref(),
+        Expr::Literal(ScalarValue::Int64(Some(1)), _)
+    ) {
+        return None;
+    }
+    let count_expr = match mul_right.as_ref() {
+        Expr::Cast(Cast { expr, .. }) => expr.as_ref(),
+        other => other,
+    };
+    let Expr::AggregateFunction(count_out) = count_expr else {
+        return None;
+    };
+    (count_out.func.name() == "count").then(|| Arc::clone(&count_out.func))
 }
 
 /// Unwraps a native 64-bit integer column or a lossless widening cast to
@@ -67,7 +135,10 @@ struct FoldableSum {
 /// Narrow bare columns (e.g. `Int32` in `col + 1i32`) are intentionally
 /// rejected because their binary arithmetic wraps/overflows in the narrow
 /// width rather than the 64-bit `SUM` accumulator domain.
-fn unwrap_widened_column(expr: &Expr, input_schema: &DFSchema) -> Option<(Column, DataType)> {
+fn unwrap_widened_column(
+    expr: &Expr,
+    input_schema: &DFSchema,
+) -> Option<(Column, DataType)> {
     match expr {
         Expr::Column(col) => {
             let dt = expr.get_type(input_schema).ok()?;
@@ -142,14 +213,18 @@ fn extract_safe_offset(
     }
 }
 
-/// Checks whether `expr` is a foldable `SUM(col +/- const)` aggregate.
+/// Checks whether `expr` is a foldable `SUM(col +/- const)` aggregate or a
+/// lossless widened `SUM(CAST(col AS Int64/UInt64))` that can share a
+/// deduplicated `SUM(col)` accumulator.
 fn match_foldable_sum(
     expr: &Expr,
-    sum_udaf: &AggregateUDF,
     input_schema: &DFSchema,
     output_type: &DataType,
 ) -> Option<FoldableSum> {
-    let Expr::AggregateFunction(AggregateFunction {
+    let Expr::AggregateFunction(agg_fn) = expr else {
+        return None;
+    };
+    let AggregateFunction {
         func,
         params:
             AggregateFunctionParams {
@@ -159,19 +234,45 @@ fn match_foldable_sum(
                 order_by,
                 null_treatment,
             },
-    }) = expr
-    else {
-        return None;
-    };
+    } = agg_fn;
 
-    if func.as_ref() != sum_udaf
-        || *distinct
+    if *distinct
         || !order_by.is_empty()
         || null_treatment.is_some()
         || args.len() != 1
         || filter.as_ref().is_some_and(|f| f.is_volatile())
     {
         return None;
+    }
+
+    // Bare lossless widening `SUM(CAST(col AS Int64/UInt64))` can share the
+    // canonical `SUM(col)` accumulator when another constant-offset SUM is
+    // folded in the same aggregate, avoiding duplicate schema names.
+    if let Expr::Cast(_) = &args[0] {
+        let (col, src_dt) = unwrap_widened_column(&args[0], input_schema)?;
+        let expected_sum_dt = match src_dt {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 => DataType::Int64,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => DataType::UInt64,
+            _ => return None,
+        };
+        if &expected_sum_dt != output_type {
+            return None;
+        }
+        let count_udaf = resolve_verified_count_udaf(agg_fn, &col)?;
+        let offset = match expected_sum_dt {
+            DataType::Int64 => SafeOffset::Signed(0),
+            DataType::UInt64 => SafeOffset::Unsigned(0),
+            _ => return None,
+        };
+        return Some(FoldableSum {
+            sum_udaf: Arc::clone(func),
+            count_udaf,
+            col,
+            op: Operator::Plus,
+            offset,
+            filter: filter.clone(),
+            is_binary_offset: false,
+        });
     }
 
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &args[0] else {
@@ -219,11 +320,15 @@ fn match_foldable_sum(
     }
 
     let offset = extract_safe_offset(scalar, output_type, *op)?;
+    let count_udaf = resolve_verified_count_udaf(agg_fn, &col)?;
     Some(FoldableSum {
+        sum_udaf: Arc::clone(func),
+        count_udaf,
         col,
         op: *op,
         offset,
         filter: filter.clone(),
+        is_binary_offset: true,
     })
 }
 
@@ -284,15 +389,6 @@ impl OptimizerRule for FoldSumConstant {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
 
-        let Some(registry) = config.function_registry() else {
-            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
-        };
-        let (Ok(sum_udaf), Ok(count_udaf)) =
-            (registry.udaf("sum"), registry.udaf("count"))
-        else {
-            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
-        };
-
         let group_len = aggregate.group_expr.len();
         let input_schema = aggregate.input.schema();
         let original_schema = Arc::clone(&aggregate.schema);
@@ -301,6 +397,9 @@ impl OptimizerRule for FoldSumConstant {
         let mut new_aggr_expr: Vec<Expr> = Vec::with_capacity(aggregate.aggr_expr.len());
         let mut aggr_index_map: HashMap<Expr, usize> =
             HashMap::with_capacity(aggregate.aggr_expr.len());
+        let mut used_schema_names: HashSet<String> = (0..group_len)
+            .map(|i| original_schema.field(i).name().clone())
+            .collect();
         let mut recipes: Vec<OutputRecipe> =
             Vec::with_capacity(aggregate.aggr_expr.len());
 
@@ -309,20 +408,32 @@ impl OptimizerRule for FoldSumConstant {
                 idx
             } else {
                 let idx = new_aggr_expr.len();
-                aggr_index_map.insert(expr.clone(), idx);
-                new_aggr_expr.push(expr);
+                let schema_name = expr.schema_name().to_string();
+                let stored = if used_schema_names.insert(schema_name) {
+                    expr.clone()
+                } else {
+                    let alias = loop {
+                        let candidate = config.alias_generator().next("__fold_sum_agg");
+                        if used_schema_names.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                    };
+                    expr.clone().alias(alias)
+                };
+                aggr_index_map.insert(expr, idx);
+                new_aggr_expr.push(stored);
                 idx
             }
         };
 
         for (i, expr) in aggregate.aggr_expr.iter().enumerate() {
             let output_type = original_schema.field(group_len + i).data_type();
-            if let Some(folded) =
-                match_foldable_sum(expr, &sum_udaf, input_schema, output_type)
-            {
-                any_folded = true;
+            if let Some(folded) = match_foldable_sum(expr, input_schema, output_type) {
+                if folded.is_binary_offset {
+                    any_folded = true;
+                }
                 let sum_expr = Expr::AggregateFunction(AggregateFunction::new_udf(
-                    Arc::clone(&sum_udaf),
+                    folded.sum_udaf,
                     vec![Expr::Column(folded.col.clone())],
                     false,
                     folded.filter.clone(),
@@ -335,7 +446,7 @@ impl OptimizerRule for FoldSumConstant {
                     None
                 } else {
                     let count_expr = Expr::AggregateFunction(AggregateFunction::new_udf(
-                        Arc::clone(&count_udaf),
+                        folded.count_udaf,
                         vec![Expr::Column(folded.col)],
                         false,
                         folded.filter,
@@ -483,7 +594,9 @@ mod tests {
             datafusion_common::plan_err!("no udwf {name}")
         }
         fn udafs(&self) -> HashSet<String> {
-            ["sum".to_string(), "count".to_string()].into_iter().collect()
+            ["sum".to_string(), "count".to_string()]
+                .into_iter()
+                .collect()
         }
         fn udwfs(&self) -> HashSet<String> {
             HashSet::new()
@@ -494,9 +607,7 @@ mod tests {
         fn higher_order_function(&self, name: &str) -> Result<Arc<HigherOrderUDF>> {
             datafusion_common::plan_err!("no higher order fn {name}")
         }
-        fn expr_planners(
-            &self,
-        ) -> Vec<Arc<dyn datafusion_expr::planner::ExprPlanner>> {
+        fn expr_planners(&self) -> Vec<Arc<dyn datafusion_expr::planner::ExprPlanner>> {
             vec![]
         }
     }
@@ -516,9 +627,7 @@ mod tests {
     }
 
     impl OptimizerConfig for TestOptimizerConfig {
-        fn query_execution_start_time(
-            &self,
-        ) -> Option<chrono::DateTime<chrono::Utc>> {
+        fn query_execution_start_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
             self.inner.query_execution_start_time()
         }
         fn alias_generator(&self) -> &Arc<datafusion_common::alias::AliasGenerator> {
@@ -583,10 +692,10 @@ mod tests {
         let plan = scan
             .aggregate(
                 Vec::<Expr>::new(),
-                vec![sum(
-                    Expr::Cast(Cast::new(Box::new(col("w")), DataType::Int64))
-                        + lit(1i64),
-                )],
+                vec![sum(Expr::Cast(Cast::new(
+                    Box::new(col("w")),
+                    DataType::Int64,
+                )) + lit(1i64))],
             )?
             .build()?;
 
@@ -744,7 +853,9 @@ mod tests {
             vec![],
             None,
         ));
-        let plan = scan.aggregate(Vec::<Expr>::new(), vec![volatile_sum])?.build()?;
+        let plan = scan
+            .aggregate(Vec::<Expr>::new(), vec![volatile_sum])?
+            .build()?;
 
         let optimized = apply_rule(plan.clone())?;
         assert_eq!(format!("{optimized}"), format!("{plan}"));
@@ -778,16 +889,17 @@ mod tests {
 
     #[test]
     fn test_fold_q29_ninety_sums_collapse_to_sum_and_count() -> Result<()> {
-        let schema = Schema::new(vec![Field::new("ResolutionWidth", DataType::Int16, true)]);
+        let schema =
+            Schema::new(vec![Field::new("ResolutionWidth", DataType::Int16, true)]);
         let scan = table_scan(Some("hits"), &schema, None)?;
         let width_col = col("\"ResolutionWidth\"");
         let mut aggrs = Vec::with_capacity(90);
         aggrs.push(sum(width_col.clone()));
         for c in 1i64..=89 {
-            aggrs.push(sum(
-                Expr::Cast(Cast::new(Box::new(width_col.clone()), DataType::Int64))
-                    + lit(c),
-            ));
+            aggrs.push(sum(Expr::Cast(Cast::new(
+                Box::new(width_col.clone()),
+                DataType::Int64,
+            )) + lit(c)));
         }
         let plan = scan.aggregate(Vec::<Expr>::new(), aggrs)?.build()?;
 
@@ -808,6 +920,276 @@ mod tests {
             agg.aggr_expr.len()
         );
         assert_eq!(proj.expr.len(), 90);
+        Ok(())
+    }
+
+    #[test]
+    fn test_fold_sum_with_filter_preserves_and_deduplicates_filter() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("other", DataType::Boolean, true),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+        let f1 = Some(Box::new(col("flag")));
+        let f2 = Some(Box::new(col("other")));
+        let aggrs = vec![
+            Expr::AggregateFunction(AggregateFunction::new_udf(
+                sum_udaf(),
+                vec![col("x") + lit(1i64)],
+                false,
+                f1.clone(),
+                vec![],
+                None,
+            )),
+            Expr::AggregateFunction(AggregateFunction::new_udf(
+                sum_udaf(),
+                vec![col("x") - lit(2i64)],
+                false,
+                f1,
+                vec![],
+                None,
+            )),
+            Expr::AggregateFunction(AggregateFunction::new_udf(
+                sum_udaf(),
+                vec![col("x") + lit(3i64)],
+                false,
+                f2,
+                vec![],
+                None,
+            )),
+        ];
+        let plan = scan.aggregate(Vec::<Expr>::new(), aggrs)?.build()?;
+
+        let orig_schema = Arc::clone(plan.schema());
+        let optimized = apply_rule(plan)?;
+        assert_eq!(optimized.schema().as_ref(), orig_schema.as_ref());
+
+        let LogicalPlan::Projection(proj) = &optimized else {
+            panic!("expected Projection above Aggregate, got:\n{optimized}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection");
+        };
+        // Two distinct filters -> 2 * (SUM + COUNT) = 4 aggregate expressions.
+        assert_eq!(agg.aggr_expr.len(), 4);
+        assert!(format!("{optimized}").contains("FILTER (WHERE t.flag)"));
+        assert!(format!("{optimized}").contains("FILTER (WHERE t.other)"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_distinct_and_order_by() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+        let distinct_sum = Expr::AggregateFunction(AggregateFunction::new_udf(
+            sum_udaf(),
+            vec![col("x") + lit(1i64)],
+            true,
+            None,
+            vec![],
+            None,
+        ));
+        let ordered_sum = Expr::AggregateFunction(AggregateFunction::new_udf(
+            sum_udaf(),
+            vec![col("x") + lit(2i64)],
+            false,
+            None,
+            vec![col("x").sort(true, true)],
+            None,
+        ));
+        let plan = scan
+            .aggregate(Vec::<Expr>::new(), vec![distinct_sum, ordered_sum])?
+            .build()?;
+
+        let optimized = apply_rule(plan.clone())?;
+        assert_eq!(format!("{optimized}"), format!("{plan}"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_fold_unsigned_addition_and_zero_offset() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("u", DataType::UInt32, true),
+            Field::new("x", DataType::Int64, true),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+        let plan = scan
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    sum(Expr::Cast(Cast::new(Box::new(col("u")), DataType::UInt64))
+                        + lit(5u64)),
+                    sum(col("x") + lit(0i64)),
+                ],
+            )?
+            .build()?;
+
+        let orig_schema = Arc::clone(plan.schema());
+        let optimized = apply_rule(plan)?;
+        assert_eq!(optimized.schema().as_ref(), orig_schema.as_ref());
+
+        let LogicalPlan::Projection(proj) = &optimized else {
+            panic!("expected Projection above Aggregate, got:\n{optimized}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection");
+        };
+        // sum(u), count(u), sum(x) — zero-offset sum(x + 0) must NOT add count(x)
+        assert_eq!(agg.aggr_expr.len(), 3);
+        assert!(format!("{optimized}").contains("CAST(count(t.u) AS UInt64)"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_custom_sum_and_ignore_poisoned_registry_count() -> Result<()> {
+        use datafusion_expr::function::AccumulatorArgs;
+        use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
+        use datafusion_functions_aggregate::min_max::max_udaf;
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct CustomSumUdf {
+            signature: Signature,
+        }
+
+        impl AggregateUDFImpl for CustomSumUdf {
+            fn name(&self) -> &str {
+                "sum"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int64)
+            }
+            fn accumulator(
+                &self,
+                _args: AccumulatorArgs,
+            ) -> Result<Box<dyn Accumulator>> {
+                datafusion_common::not_impl_err!("test stub")
+            }
+        }
+
+        let schema = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+
+        // 1. Custom UDAF named "sum" must NOT be folded.
+        let custom_sum = Arc::new(AggregateUDF::from(CustomSumUdf {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        }));
+        let custom_plan = scan
+            .clone()
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![Expr::AggregateFunction(AggregateFunction::new_udf(
+                    custom_sum,
+                    vec![col("x") - lit(1i64)],
+                    false,
+                    None,
+                    vec![],
+                    None,
+                ))],
+            )?
+            .build()?;
+        let optimized_custom = apply_rule(custom_plan.clone())?;
+        assert_eq!(format!("{optimized_custom}"), format!("{custom_plan}"));
+
+        // 2. Poisoned registry mapping "count" -> MAX must NOT affect built-in SUM.
+        let poisoned_cfg = TestOptimizerConfig {
+            inner: OptimizerContext::new().with_max_passes(1),
+            registry: TestRegistry {
+                sum: sum_udaf(),
+                count: max_udaf(),
+            },
+        };
+        let builtin_plan = scan
+            .aggregate(Vec::<Expr>::new(), vec![sum(col("x") - lit(1i64))])?
+            .build()?;
+        let optimized_builtin = FoldSumConstant::new()
+            .rewrite(builtin_plan, &poisoned_cfg)?
+            .data;
+        let rendered = format!("{optimized_builtin}");
+        assert!(
+            rendered.contains("count(t.x)") && !rendered.contains("max("),
+            "expected built-in count, never poisoned registry max, got:\n{rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_widened_cast_sum_and_count_no_duplicate_schema_names() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("w", DataType::Int16, true)]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+        let cast_w = Expr::Cast(Cast::new(Box::new(col("w")), DataType::Int64));
+
+        // SUM(CAST(w AS Int64)) alongside SUM(CAST(w AS Int64) - 1) must not
+        // collide on "sum(t.w)" and should share a single SUM(w) + COUNT(w).
+        let plan_sum = scan
+            .clone()
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![sum(cast_w.clone()), sum(cast_w.clone() - lit(1i64))],
+            )?
+            .build()?;
+        let orig_sum_schema = Arc::clone(plan_sum.schema());
+        let opt_sum = apply_rule(plan_sum)?;
+        assert_eq!(opt_sum.schema().as_ref(), orig_sum_schema.as_ref());
+        let LogicalPlan::Projection(proj) = &opt_sum else {
+            panic!("expected Projection above Aggregate, got:\n{opt_sum}");
+        };
+        let LogicalPlan::Aggregate(agg) = proj.input.as_ref() else {
+            panic!("expected Aggregate under Projection");
+        };
+        assert_eq!(agg.aggr_expr.len(), 2);
+
+        // COUNT(CAST(w AS Int64)) alongside SUM(CAST(w AS Int64) - 1) must not
+        // collide on "count(t.w)" when synthesizing COUNT(w).
+        let count_cast_w = Expr::AggregateFunction(AggregateFunction::new_udf(
+            count_udaf(),
+            vec![cast_w.clone()],
+            false,
+            None,
+            vec![],
+            None,
+        ));
+        let plan_count = scan
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![count_cast_w, sum(cast_w - lit(1i64))],
+            )?
+            .build()?;
+        let orig_count_schema = Arc::clone(plan_count.schema());
+        let opt_count = apply_rule(plan_count)?;
+        assert_eq!(opt_count.schema().as_ref(), orig_count_schema.as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn test_group_field_name_and_alias_generator_collision_safety() -> Result<()> {
+        // Table `t` has group columns literally named `"sum(t.w)"` and
+        // `"__fold_sum_agg_1"`. Folding `SUM(w - 1)` must detect the unqualified
+        // field-name collision with qualified group column `t."sum(t.w)"` AND
+        // skip the already-occupied `"__fold_sum_agg_1"` alias.
+        let schema = Schema::new(vec![
+            Field::new("w", DataType::Int64, true),
+            Field::new("sum(t.w)", DataType::Int64, true),
+            Field::new("__fold_sum_agg_1", DataType::Int64, true),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?;
+        let plan = scan
+            .aggregate(
+                vec![
+                    Expr::Column(Column::new(Some("t"), "sum(t.w)")),
+                    Expr::Column(Column::new(Some("t"), "__fold_sum_agg_1")),
+                ],
+                vec![sum(col("w") - lit(1i64))],
+            )?
+            .build()?;
+
+        let orig_schema = Arc::clone(plan.schema());
+        let optimized = apply_rule(plan)?;
+        assert_eq!(optimized.schema().as_ref(), orig_schema.as_ref());
+        assert!(matches!(optimized, LogicalPlan::Projection(_)));
         Ok(())
     }
 }

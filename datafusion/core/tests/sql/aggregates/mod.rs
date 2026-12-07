@@ -1009,3 +1009,4 @@ pub fn split_fuzz_timestamp_data_into_batches(
 pub mod basic;
 pub mod dict_nulls;
 mod nested_nullability;
+mod optimizer_rewrites;
