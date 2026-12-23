@@ -35,6 +35,8 @@
 //!   array indexes, or null when absent;
 //! - `variant_get_text(v, path...)`: the same value as text (a string as
 //!   itself, any other value as its JSON text, null when absent or null);
+//! - `variant_array_length(v)`: the element count of a Variant list, or null
+//!   for null rows and non-list values;
 //! - `parse_json(text)` / `try_parse_json(text)`: a Variant from JSON text;
 //! - `to_json(v)`: the JSON text of a Variant; and
 //! - [`planner::VariantFunctionPlanner`], which plans `v -> k` as
@@ -59,6 +61,7 @@ use parquet_variant_compute::{VariantArray, VariantType, unshred_variant};
 
 pub mod get;
 pub mod json;
+pub mod length;
 #[cfg(feature = "sql")]
 pub mod planner;
 
@@ -68,6 +71,10 @@ pub static VARIANT_GET: LazyLock<Arc<ScalarUDF>> =
 /// `variant_get_text`: the text at a path.
 pub static VARIANT_GET_TEXT: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(get::VariantGet::new(true))));
+/// `variant_array_length`: the element count of a Variant list.
+pub static VARIANT_ARRAY_LENGTH: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    Arc::new(ScalarUDF::new_from_impl(length::VariantArrayLength::new()))
+});
 /// `parse_json`: a Variant from JSON text, raising on invalid JSON.
 pub static PARSE_JSON: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(json::ParseJson::new(false))));
@@ -83,6 +90,7 @@ pub fn all_default_variant_functions() -> Vec<Arc<ScalarUDF>> {
     [
         &VARIANT_GET,
         &VARIANT_GET_TEXT,
+        &VARIANT_ARRAY_LENGTH,
         &PARSE_JSON,
         &TRY_PARSE_JSON,
         &TO_JSON,
